@@ -1,0 +1,373 @@
+---
+title: "SK cohort - Figure 1"
+author: "Anthony Cillo"
+date: "2026-11-29"
+output: html_document
+---
+
+## Introduction
+
+This R markdown file contains the code necessary to create Figure 1.
+
+## Load packages 
+
+```{r}
+
+library(Seurat)
+library(tidyverse)
+library(ggalluvial)
+library(qs)
+library(tidyverse)
+library(ggalluvial)
+library(patchwork)
+library(ggrastr)
+library(here)
+
+```
+
+## Set up color palette
+
+```{r}
+
+source("palette_selection.R")
+
+```
+
+## Load data
+
+```{r}
+
+umap_meta <- readRDS("../Data/sk_ser_overall_umap_meta_260614.rds")
+mp <- readr::read_tsv("../Data/k-7_metaprogram_scores.tsv.gz")
+annot_dat <- readr::read_tsv("../Data/sk_cohort_scpca_annot_mps_260817.tsv.gz")
+
+annot_dat_sub <- annot_dat %>%
+  select(scpca_library_id,cell_barcode,cell_type_assignment)
+colnames(annot_dat_sub)[2] <- "barcodes"
+
+## Combine data
+mp_wide <- mp %>%
+  pivot_wider(names_from="metaprogram",values_from="mp_score")
+
+### Add metaprograms
+umap_meta <- left_join(umap_meta,mp_wide,by=c("unique_id","barcodes"))
+
+### Add final cell annotations 
+umap_meta <- umap_meta %>%
+  mutate(scpca_library_id=sapply(strsplit(unique_id,split="-"),function(x) x[[1]])) %>%
+  left_join(.,annot_dat_sub,by=c("scpca_library_id","barcodes"))
+
+## Interrogate final data
+table(umap_meta$cell_type_assignment,useNA="always")
+
+umap_meta %>%
+  select(annotation_tier0,cell_type_assignment) %>%
+  filter(is.na(cell_type_assignment)) %>%
+  select(annotation_tier0) %>%
+  table()
+
+table(umap_meta$cell_type_assignment,useNA="always")
+
+```
+
+## Overview of study 
+
+Place saver for study overview.
+
+```{r}
+
+p1 <- plot_spacer()
+
+```
+
+## Create pie chart of conditions 
+
+```{r}
+
+dat_for_pie <- umap_meta %>%
+  select(participant_id,disease_timing,tumor_type,treatment_type,metastases_present_at_diagnosis) %>%
+  mutate(
+    disease_timing = replace_na(as.character(disease_timing), "Unknown"),
+    tumor_type = replace_na(as.character(tumor_type), "Unknown"),
+    treatment_type = replace_na(as.character(treatment_type), "Unknown"),
+    metastases_present_at_diagnosis = replace_na(
+      as.character(metastases_present_at_diagnosis),
+      "Unknown"
+    )
+  ) %>%
+  distinct() %>%
+  gather(clinical_criteria,values,-participant_id) %>%
+  split(.$clinical_criteria) %>%
+  lapply(.,function(x) {
+    x %>%
+      select(values) %>%
+      table() %>%
+      data.frame() %>%
+      mutate(percentage=paste0(round(100*Freq/sum(Freq)),"%"))
+  })
+
+clin_var_names <- c("Disease timing","Metastasis at diagnosis","Treatment timepoint","Tumor type")
+dat_for_pie <- dat_for_pie[c(1,4,3,2)]
+clin_var_names <- clin_var_names[c(1,4,3,2)]
+
+p2 <- dat_for_pie[[1]] %>%
+  ggplot(aes(x="",y=Freq,fill=values)) +
+    geom_col(width=1,colour="white") +
+    coord_polar(theta="y") +
+    scale_fill_manual(values=figure2_discrete(30), name=NULL) +
+    geom_text(aes(label=percentage),
+              position=position_stack(vjust=0.5),
+              color="white",
+              size=5
+              ) +
+    theme_void() +
+    ggtitle(clin_var_names[1])
+
+p3 <- dat_for_pie[[2]] %>%
+  ggplot(aes(x="",y=Freq,fill=values)) +
+    geom_col(width=1,colour="white") +
+    coord_polar(theta="y") +
+    scale_fill_manual(values=figure2_discrete(30), name=NULL) +
+    geom_text(aes(label=percentage),
+              position=position_stack(vjust=0.5),
+              color="white",
+              size=5
+              ) +
+    theme_void() +
+    ggtitle(clin_var_names[2])
+
+p4 <- dat_for_pie[[3]] %>%
+  ggplot(aes(x="",y=Freq,fill=values)) +
+    geom_col(width=1,colour="white") +
+    coord_polar(theta="y") +
+    scale_fill_manual(values=figure2_discrete(30), name=NULL) +
+    geom_text(aes(label=percentage),
+              position=position_stack(vjust=0.5),
+              color="white",
+              size=5
+              ) +
+    theme_void() +
+    ggtitle(clin_var_names[3])
+
+p5 <- dat_for_pie[[4]] %>%
+  ggplot(aes(x="",y=Freq,fill=values)) +
+    geom_col(width=1,colour="white") +
+    coord_polar(theta="y") +
+    scale_fill_manual(values=figure2_discrete(30), name=NULL) +
+    geom_text(aes(label=percentage),
+              position=position_stack(vjust=0.5),
+              color="white",
+              size=5
+              ) +
+    theme_void() +
+    ggtitle(clin_var_names[4])
+
+```
+
+## Create alluvial plot 
+
+```{r}
+
+# Clean up missing values and make variables factors
+plot_df <- umap_meta %>%
+  select(participant_id,disease_timing,tumor_type,treatment_type,metastases_present_at_diagnosis) %>%
+  mutate(
+    disease_timing = replace_na(as.character(disease_timing), "Unknown"),
+    tumor_type = replace_na(as.character(tumor_type), "Unknown"),
+    treatment_type = replace_na(as.character(treatment_type), "Unknown"),
+    metastases_present_at_diagnosis = replace_na(
+      as.character(metastases_present_at_diagnosis),
+      "Unknown"
+    )
+  ) %>%
+  distinct()
+
+# Collapse to counts for each combination of categories
+alluvial_df <- plot_df %>%
+  count(
+    tumor_type,
+    disease_timing,
+    treatment_type,
+    metastases_present_at_diagnosis,
+    name = "n"
+  )
+
+# Clean up names
+alluvial_df <- alluvial_df %>%
+  mutate(tumor_type=ifelse(tumor_type=="met","Metastasis","Primary")) %>%
+  mutate(treatment_type=recode(treatment_type,
+    `pre`="Pre-treatment",
+    `post`="Post-treatment",
+    `post-induction`="Post-induction")
+  ) %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("Primary","Metastasis"))) %>%
+  mutate(treatment_type=as.factor(treatment_type)) %>%
+  mutate(treatment_type=factor(treatment_type,levels=c("Pre-treatment",
+    "Post-induction",
+    "Post-treatment",
+    "unk"
+  )
+  )) %>%
+  mutate(metastases_present_at_diagnosis=ifelse(metastases_present_at_diagnosis=="no","No","Yes"))
+
+colnames(alluvial_df) <- c("Tumor type","Disease timing","Treatment type","Metastasis at diagnosis","n")
+
+# Check that the data are valid for ggalluvial
+is_alluvia_form(
+  alluvial_df,
+  axes = 1:4,
+  silent = TRUE
+)
+
+# Plot
+p6 <- ggplot(
+  alluvial_df,
+  aes(
+    axis1 = `Disease timing`,
+    axis2 = `Tumor type`,
+    axis3 = `Treatment type`,
+    axis4 = `Metastasis at diagnosis`,
+    y = n
+  )
+) +
+  geom_alluvium(
+    aes(fill = `Tumor type`),
+    width = 1/12,
+    alpha = 0.75
+  ) +
+  geom_stratum(
+    width = 1/12,
+    color = "grey30",
+    fill = "grey90"
+  ) +
+  geom_text(
+    stat = "stratum",
+    aes(label = after_stat(stratum)),
+    size = 3
+  ) +
+  scale_x_discrete(
+    limits = c(
+      "Disease timing",
+      "Tumor type",
+      "Treatment type",
+      "Metastasis at diagnosis"
+    ),
+    expand = c(0.08, 0.08)
+  ) +
+  labs(
+    x = NULL,
+    y = "Number of samples",
+    fill = "Tumor type",
+    title = NULL
+  ) +
+  theme_minimal(base_size = 17, base_family = "Helvetica") +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    plot.title = element_text(face = "bold"),
+    legend.position = "right"
+  ) +
+  scale_fill_manual(values=c(figure2_lavender,figure2_teal))
+
+```
+
+## SCPCA-NF and EWS_NF workflow
+
+```{r}
+
+p7 <- plot_spacer()
+
+```
+
+## Create overall umap 
+
+```{r}
+
+cell_types <- umap_meta %>%
+  filter(!is.na(cell_type_assignment)) %>%
+  mutate(`Cell type`=as.factor(cell_type_assignment)) %>%
+  pull(`Cell type`) %>%
+  unique() %>%
+  as.character()
+
+cell_type_colors <- figure2_discrete(length(cell_types))
+names(cell_type_colors) <- cell_types
+
+# One centered legend shared by both UMAPs.
+legend_data <- data.frame(cell_type=sort(cell_types), x=0, y=0)
+p8_l <- ggplot(legend_data, aes(x=x, y=y, colour=cell_type)) +
+  geom_point(alpha=0) +
+  scale_colour_manual(values=cell_type_colors, breaks=sort(cell_types),
+                      name=NULL, drop=FALSE) +
+  guides(colour=guide_legend(nrow=4, byrow=TRUE,
+         override.aes=list(alpha=1, size=3))) +
+  ggtitle("Cell type") +
+  theme_void(base_family="Helvetica") +
+  theme(legend.position="top",
+        legend.justification="center",
+        legend.box.just="center",
+        plot.title=element_text(size=15, face="bold", hjust=0.5),
+        legend.text=element_text(size=12),
+        legend.key.width=grid::unit(0.35, "cm"),
+        legend.spacing.x=grid::unit(0.25, "cm"))
+
+p8_1 <- umap_meta %>%
+  filter(tumor_type=="primary") %>%
+  filter(!is.na(cell_type_assignment)) %>% 
+  mutate(`Cell type`=cell_type_assignment) %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("primary","met"))) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),size=0.4,colour="black")) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=`Cell type`),size=0.3,show.legend=FALSE)) +
+  scale_color_manual(values=cell_type_colors) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        panel.grid = element_blank(),
+        panel.border = element_blank(),
+        legend.position = "none"
+        ) +
+  ggtitle("Primary tumor")
+
+p8_2 <- umap_meta %>%
+  filter(tumor_type=="met") %>%
+  filter(!is.na(cell_type_assignment)) %>% 
+  mutate(`Cell type`=cell_type_assignment) %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("primary","met"))) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),size=0.4,colour="black")) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=`Cell type`),size=0.3,show.legend=FALSE)) +
+  scale_color_manual(values=cell_type_colors) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        panel.grid = element_blank(),
+        panel.border = element_blank(),
+        legend.position = "none"
+        ) +
+  guides(color = guide_legend(override.aes = list(size = 1))) +
+  ggtitle("Metastatic tumor")
+
+```
+
+## Show plots
+
+```{r}
+
+p1
+p2
+p3 
+p4
+p5
+p6
+p7
+p8_1
+p8_2 
+p8_l
+
+```
+

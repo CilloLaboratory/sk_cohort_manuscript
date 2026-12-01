@@ -1,0 +1,449 @@
+---
+title: "SK cohort - Figure 3"
+author: "Anthony Cillo"
+date: "2026-11-29"
+output: html_document
+---
+
+## Introduction
+
+In this figure, we will link tumor cell states with our identified metaprograms.
+
+## Load packages
+
+```{r}
+
+library(Seurat)
+library(tidyverse)
+library(patchwork)
+library(cluster)
+library(ggpubr)
+library(ggrastr)
+library(qs)
+library(here)
+
+```
+
+## Set color palette
+
+```{r}
+
+source("palette_selection.R")
+
+```
+
+## Load data
+
+```{r}
+
+ser <- qread("../Data/SK_tumor_ser_min_261023.qs")
+mp_data <- readRDS("../Data/k-7_metaprograms.rds")
+degs_tumor_state <- readRDS("../Data/sk_tumor_cells_tumor_state_degs_261024.rds")
+degs_mp <- readRDS("../Data/sk_tumor_cells_mp_degs_261024.rds")
+
+```
+
+## Create umap and metadata
+
+```{r}
+
+umap <- Embeddings(ser,reduction="umap")
+
+meta <- ser@meta.data 
+
+umap_meta <- cbind(umap,meta)
+
+```
+
+## Create umap plots 
+
+```{r}
+
+p1_full <- umap_meta %>%
+  mutate(Clusters=as.factor(RNA_snn_leiden_res_0_3)) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),colour="black",size=0.5)) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=Clusters),size=0.3)) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text=element_blank(),
+        panel.grid=element_blank(),
+        panel.border=element_blank(),
+        axis.ticks = element_blank()
+  ) +
+  guides(color = guide_legend(override.aes = list(size = 1)))
+
+legend <- cowplot::get_legend(p1_full)
+p1_l <- ggplotify::as.ggplot(legend)
+
+p1 <- umap_meta %>%
+  mutate(Clusters=as.factor(RNA_snn_leiden_res_0_3)) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),colour="black",size=0.5)) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=Clusters),size=0.3)) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text=element_blank(),
+        panel.grid=element_blank(),
+        panel.border=element_blank(),
+        axis.ticks = element_blank(),
+        legend.position="none"
+        )
+
+p2_full <- umap_meta %>%
+  mutate(RNA_snn_leiden_res_0_3=as.factor(RNA_snn_leiden_res_0_3)) %>%
+  mutate(`Tumor cell types`=refined_annotations) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),colour="black",size=0.5)) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=`Tumor cell types`),size=0.3)) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text=element_blank(),
+        panel.grid=element_blank(),
+        panel.border=element_blank(),
+        axis.ticks = element_blank()
+  ) +
+  guides(color = guide_legend(override.aes = list(size = 1)))
+
+legend <- cowplot::get_legend(p2_full)
+p2_l <- ggplotify::as.ggplot(legend)
+
+p2 <- umap_meta %>%
+  mutate(RNA_snn_leiden_res_0_3=as.factor(RNA_snn_leiden_res_0_3)) %>%
+  mutate(`Tumor cell types`=refined_annotations) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),colour="black",size=0.5)) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=`Tumor cell types`),size=0.3)) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text=element_blank(),
+        panel.grid=element_blank(),
+        panel.border=element_blank(),
+        axis.ticks = element_blank(),
+        legend.position="none"
+  ) +
+  guides(color = guide_legend(override.aes = list(size = 1)))
+
+max_mp_per_cell <- umap_meta %>%
+  select(all_of(grep("MP0",colnames(umap_meta),value=T))) %>%
+  t() %>%
+  scale() %>%
+  t() %>%
+  apply(.,1,which.max)
+
+umap_meta$max_mp <- max_mp_per_cell
+
+p3_full <- umap_meta %>%
+  mutate(Metaprograms=as.factor(max_mp)) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),colour="black",size=0.5)) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=Metaprograms),size=0.3)) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text=element_blank(),
+        panel.grid=element_blank(),
+        panel.border=element_blank(),
+        axis.ticks = element_blank()
+  ) +
+  guides(color = guide_legend(override.aes = list(size = 1)))
+
+legend <- cowplot::get_legend(p3_full)
+p3_l <- ggplotify::as.ggplot(legend)
+
+p3 <- umap_meta %>%
+  mutate(Metaprograms=as.factor(max_mp)) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),colour="black",size=0.5)) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=Metaprograms),size=0.3)) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text=element_blank(),
+        panel.grid=element_blank(),
+        panel.border=element_blank(),
+        axis.ticks = element_blank(),
+        legend.position="none"
+  ) +
+  guides(color = guide_legend(override.aes = list(size = 1)))
+
+```
+
+## Create bar plots 
+
+```{r}
+
+p4 <- umap_meta %>%
+  select(RNA_snn_leiden_res_0_3,refined_annotations) %>%
+  group_by(RNA_snn_leiden_res_0_3) %>%
+  mutate(tot_cells=n()) %>% 
+  group_by(refined_annotations,RNA_snn_leiden_res_0_3) %>%
+  mutate(cell_type_count=n()) %>% 
+  ungroup() %>%
+  mutate(cell_freq=cell_type_count/tot_cells) %>%
+  select(RNA_snn_leiden_res_0_3,refined_annotations,cell_freq) %>%
+  distinct() %>%
+  mutate(`Tumor cell types`=refined_annotations) %>%
+  ggplot(.,aes(x=as.factor(RNA_snn_leiden_res_0_3),y=cell_freq,fill=`Tumor cell types`)) +
+  geom_col() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position="bottom") +
+  xlab("Leiden clusters") +
+  ylab("Tumor type proportion") +
+  scale_y_continuous(expand=c(0,0))
+
+p5 <- umap_meta %>%
+  select(RNA_snn_leiden_res_0_3,max_mp) %>%
+  group_by(RNA_snn_leiden_res_0_3) %>%
+  mutate(tot_cells=n()) %>% 
+  group_by(max_mp,RNA_snn_leiden_res_0_3) %>%
+  mutate(cell_type_count=n()) %>% 
+  ungroup() %>%
+  mutate(cell_freq=cell_type_count/tot_cells) %>%
+  select(max_mp,RNA_snn_leiden_res_0_3,cell_freq) %>%
+  mutate(Metaprogram=as.factor(max_mp)) %>%
+  distinct() %>%
+  ggplot(.,aes(x=as.factor(RNA_snn_leiden_res_0_3),y=cell_freq,fill=Metaprogram)) +
+  geom_col() +
+  theme(legend.position="bottom") +
+  xlab("Leiden clusters") +
+  ylab("Metaprogram proportion") +
+  scale_y_continuous(expand=c(0,0))
+
+p8 <- umap_meta %>%
+  select(refined_annotations,max_mp) %>%
+  table() %>%
+  prop.table(margin=1) %>%
+  data.frame() %>%
+  filter(refined_annotations=="tumor-high") %>%
+  mutate(Metaprogram=as.factor(max_mp)) %>%
+  ggplot(.,aes(x=Metaprogram,y=Freq,fill=Metaprogram)) +
+  geom_col() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position="none") +
+  xlab("Metaprogram") +
+  ylab("Frequency of tumor-high cells")
+
+```
+
+## Relationship between tumor high low and mps 
+
+```{r}
+
+p6 <- umap_meta %>%
+  select(max_mp,refined_annotations) %>%
+  group_by(max_mp) %>%
+  mutate(mp_count=n()) %>%
+  group_by(max_mp,refined_annotations) %>%
+  mutate(mp_annot_count=n()) %>%
+  ungroup() %>%
+  mutate(mp_freq=mp_annot_count/mp_count) %>%
+  mutate(Metaprogram=as.factor(max_mp)) %>%
+  mutate(`Tumor cell types`=refined_annotations) %>%
+  distinct() %>%
+  ggplot(.,aes(x=Metaprogram,y=mp_freq,fill=`Tumor cell types`)) +
+  geom_col() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position="bottom") + 
+  scale_y_continuous(expand=c(0,0)) +
+  ylab("Tumor type proportion")
+
+```
+
+## Per cell metaprogram assignments 
+
+```{r}
+
+mps_scaled <- umap_meta %>%
+  select(all_of(grep("MP0",colnames(umap_meta),value=T))) %>%
+  t() %>%
+  scale() %>%
+  t() %>%
+  data.frame()
+
+cor_res <- mps_scaled %>%
+  cor(.,method="pearson")
+
+diag(cor_res) <- NA
+
+# Establish range
+my_min <- -1
+my_max <- 1
+
+my_breaks <- seq(my_min, my_max, length.out = 101)
+
+# Create a matching color palette (length of colors must be length of breaks - 1)
+my_colors <- figure2_diverging(100)
+
+# Pass breaks and color to pheatmap
+p7 <- ggplotify::as.ggplot(
+  pheatmap::pheatmap(
+  cor_res,
+  color = my_colors, 
+  breaks = my_breaks,
+  na_col = "white"
+  )
+)
+
+```
+
+
+## Density plots of MPs
+
+```{r}
+
+cor_mat <- mp_data$cor_matrix
+spectra_ids <- rownames(cor_mat)
+stopifnot(is.matrix(cor_mat), identical(spectra_ids, colnames(cor_mat)),
+          all(spectra_ids %in% names(mp_data$clusters)))
+assignment <- unname(mp_data$clusters[spectra_ids])
+mp_names <- sprintf("MP%02d", seq_len(mp_data$n_metaprograms))
+
+pair_index <- which(upper.tri(cor_mat), arr.ind = TRUE)
+pair_cor <- cor_mat[pair_index]
+mp_a <- assignment[pair_index[, 1]]
+mp_b <- assignment[pair_index[, 2]]
+
+plot_data <- bind_rows(lapply(seq_along(mp_names), function(i) {
+  within <- mp_a == i & mp_b == i
+  between <- xor(mp_a == i, mp_b == i)
+  data.frame(
+    MP = mp_names[i],
+    correlation = c(pair_cor[between], pair_cor[within]),
+    group = rep(c("Between MPs", "Within MP"), c(sum(between), sum(within)))
+  )
+})) %>%
+  mutate(MP = factor(MP, levels = mp_names),
+         group = factor(group, levels = c("Between MPs", "Within MP")))
+
+panel_stats <- plot_data %>%
+  group_by(MP, group) %>%
+  summarise(n_pairs = n(), mean_correlation = mean(correlation), .groups = "drop") %>%
+  mutate(group = gsub(" ", ".", as.character(group))) %>%
+  tidyr::pivot_wider(names_from = group,
+                     values_from = c(n_pairs, mean_correlation)) %>%
+  mutate(delta_mean = mean_correlation_Within.MP - mean_correlation_Between.MPs,
+         label = sprintf("Delta mean = %.2f", delta_mean))
+
+## Build plot 
+palette <- c("Between MPs" = figure2_coral, "Within MP" = figure2_purple)
+
+p9 <- plot_data %>%
+  ggplot(.,aes(correlation, fill = group, colour = group)) +
+  geom_density(alpha = 0.25, linewidth = 0.85, adjust = 1, na.rm = TRUE) +
+  geom_text(data = panel_stats,
+            aes(x = -1, y = Inf, label = label),
+            inherit.aes = FALSE, hjust = 0, vjust = 1.2, size = 3.5) +
+  facet_wrap(~ MP, ncol = 3, scales = "free_y") +
+  scale_fill_manual(values = palette, name = "MP comparison group") +
+  scale_colour_manual(values = palette, name = "MP comparison group") +
+  scale_x_continuous(limits = c(-1, 1), breaks = seq(-1, 1, .5)) +
+  labs(x = "Correlation", y = "Density",
+       caption = "One observation per unordered pair of source spectra; labels are within-minus-between mean correlations") +
+  theme_bw(base_size = 17, base_family = "Helvetica") +
+  theme(panel.grid.minor = element_blank(),
+        strip.background = element_rect(fill = "white"),
+        strip.text = element_text(size = 14),
+        legend.position = "right")
+
+p9_no_l <- plot_data %>%
+  ggplot(.,aes(correlation, fill = group, colour = group)) +
+  geom_density(alpha = 0.25, linewidth = 0.85, adjust = 1, na.rm = TRUE) +
+  geom_text(data = panel_stats,
+            aes(x = -1, y = Inf, label = label),
+            inherit.aes = FALSE, hjust = 0, vjust = 1.2, size = 3.5) +
+  facet_wrap(~ MP, ncol = 3, scales = "free_y") +
+  scale_fill_manual(values = palette, name = "MP comparison group") +
+  scale_colour_manual(values = palette, name = "MP comparison group") +
+  scale_x_continuous(limits = c(-1, 1), breaks = seq(-1, 1, .5)) +
+  labs(x = "Correlation", y = "Density",
+       caption = "One observation per unordered pair of source spectra; labels are within-minus-between mean correlations") +
+  theme_bw(base_size = 17, base_family = "Helvetica") +
+  theme(panel.grid.minor = element_blank(),
+        strip.background = element_rect(fill = "white"),
+        strip.text = element_text(size = 14),
+        legend.position = "none")
+
+
+```
+
+## Plot tumor-high cells
+
+```{r}
+
+mp_cols <- sprintf("MP%02d", 1:7)
+meta_cols <- c("sample_id", "participant_id", "tumor_type",
+               "refined_annotations", "nCount_RNA", mp_cols)
+
+meta <- ser@meta.data[, meta_cols]
+
+score_matrix <- as.matrix(meta[mp_cols])
+raw_winner <- mp_cols[max.col(score_matrix)]
+row_scaled_winner <- mp_cols[max.col(t(scale(t(score_matrix))))]
+global_z <- scale(score_matrix)
+
+for (mp in mp_cols) {
+  meta[[paste0("z_", mp)]] <- (meta[[mp]] - mean(meta[[mp]])) / sd(meta[[mp]])
+}
+z_cols <- paste0("z_", mp_cols)
+tumor_high <- meta %>% filter(refined_annotations == "tumor-high")
+sample_summary_all <- tumor_high %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  summarise(n_tumor_high = n(), across(all_of(z_cols), mean),
+            median_MP01 = median(MP01), median_MP06 = median(MP06),
+            median_nCount = median(nCount_RNA), .groups = "drop")
+
+make_pairs <- function(min_cells = 30) {
+  participant_type <- sample_summary_all %>%
+    filter(n_tumor_high >= min_cells) %>%
+    group_by(participant_id, tumor_type) %>%
+    summarise(n_samples = n(), across(all_of(c(z_cols, "median_MP01", "median_MP06", "median_nCount")), mean),
+              .groups = "drop")
+  inner_join(
+    participant_type %>% filter(tumor_type == "met") %>% select(-tumor_type),
+    participant_type %>% filter(tumor_type == "primary") %>% select(-tumor_type),
+    by = "participant_id", suffix = c("_met", "_primary"))
+}
+pairs <- make_pairs(30)
+cat(nrow(pairs), "participants have qualifying primary and metastatic tumor-high samples.\n")
+
+paired_results <- bind_rows(lapply(mp_cols, function(mp) {
+  delta <- pairs[[paste0("z_", mp, "_met")]] - pairs[[paste0("z_", mp, "_primary")]]
+  tibble(MP = mp, n_pairs = length(delta), mean_delta_z = mean(delta),
+         median_delta_z = median(delta), n_higher_in_met = sum(delta > 0),
+         wilcoxon_p = wilcox.test(delta, exact = TRUE)$p.value)
+})) %>%
+  mutate(bh_q = p.adjust(wilcoxon_p, method = "BH"))
+
+pair_dat <- pairs %>%
+  select(participant_id, z_MP06_primary, z_MP06_met) %>%
+  pivot_longer(-participant_id, names_to = c("MP", "tumor_type"),
+               names_pattern = "z_(MP[0-9]{2})_(primary|met)", values_to = "mean_z") %>%
+  mutate(tumor_type = factor(tumor_type, levels = c("primary", "met")))
+
+p10 <- pair_dat %>% 
+  mutate(`Tumor type`=as.character(tumor_type)) %>%
+  mutate(`Tumor type`=recode(`Tumor type`,
+                             `primary`="Primary",
+                             `met`="Metastatic")) %>%
+  mutate(`Tumor type`=factor(`Tumor type`,levels=c("Primary","Metastatic"))) %>%
+  arrange(participant_id,`Tumor type`) %>%
+  ggplot(aes(x=`Tumor type`,y=mean_z)) +
+  geom_point() +
+  geom_line(aes(group = participant_id),alpha = .45) + geom_point(size = 1.5) +
+  # labs(title = "Participant-matched tumor-high MP scores",
+  #     x = NULL, y = "Mean MP z-score within sample, then participant/type") +
+  stat_compare_means(method="wilcox.test",paired=T) + 
+  theme_bw(base_size=17,base_family="Helvetica") +
+  ylab("Mean MP06 score per sample")
+
+```
+
+## Show plots
+
+```{r}
+
+p1
+p2
+p3
+p4
+p5
+p6
+p7
+p8
+p9
+p10
+
+```

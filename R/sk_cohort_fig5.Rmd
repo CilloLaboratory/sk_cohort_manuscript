@@ -1,0 +1,1458 @@
+---
+title: "SK Cohort - Figure 5"
+author: "Anthony Cillo"
+date: "2026-11-29"
+output: html_document
+---
+
+## Introduction
+
+In this figure, we will evaluate tumor microenvironmental evolution between primary disease and metastatic disease.
+
+## Load packages
+
+```{r}
+
+library(tidyverse)
+library(patchwork)
+library(cluster)
+library(ggpubr)
+library(qs)
+
+```
+
+## Set color palette
+
+```{r}
+
+source("palette_selection.R")
+
+```
+
+## Build helper functions 
+
+```{r}
+
+mode_or_na <- function(x) {
+  x <- x[!is.na(x) & x != ""]
+  if (length(x) == 0) {
+    return(NA_character_)
+  }
+  names(sort(table(x), decreasing = TRUE))[1]
+}
+
+cosine_distance_matrix <- function(mat) {
+  row_norms <- sqrt(rowSums(mat^2))
+  normalized_mat <- mat
+
+  nonzero <- row_norms > 0
+  if (any(nonzero)) {
+    normalized_mat[nonzero, ] <- normalized_mat[nonzero, , drop = FALSE] / row_norms[nonzero]
+  }
+  if (any(!nonzero)) {
+    normalized_mat[!nonzero, ] <- 0
+  }
+
+  similarity <- normalized_mat %*% t(normalized_mat)
+  similarity[similarity > 1] <- 1
+  similarity[similarity < -1] <- -1
+
+  as.dist(1 - similarity)
+}
+
+choose_cosine_pam_k <- function(mat, max_k = 6) {
+  n_obs <- nrow(mat)
+
+  if (n_obs < 4) {
+    return(list(best_k = 1, pam_fit = NULL, silhouette_tbl = tibble(k = 1, avg_silhouette = NA_real_)))
+  }
+
+  candidate_k <- 2:min(max_k, n_obs - 1)
+  cosine_dist <- cosine_distance_matrix(mat)
+
+  fit_tbl <- lapply(candidate_k, function(k) {
+    pam_fit <- cluster::pam(cosine_dist, k = k, diss = TRUE)
+
+    tibble(
+      k = k,
+      avg_silhouette = pam_fit$silinfo$avg.width,
+      pam_fit = list(pam_fit)
+    )
+  }) %>%
+    bind_rows() %>%
+    arrange(desc(avg_silhouette), k)
+
+  list(
+    best_k = fit_tbl$k[1],
+    pam_fit = fit_tbl$pam_fit[[1]],
+    silhouette_tbl = fit_tbl %>% select(k, avg_silhouette)
+  )
+}
+
+label_trajectory_group <- function(dx, dy) {
+  if (!is.finite(dx) || !is.finite(dy) || (dx == 0 && dy == 0)) {
+    return("Minimal / mixed shift")
+  }
+
+  if (abs(dx) >= abs(dy)) {
+    if (dx >= 0) {
+      "PC1-increasing trajectory"
+    } else {
+      "PC1-decreasing trajectory"
+    }
+  } else {
+    if (dy >= 0) {
+      "PC2-increasing trajectory"
+    } else {
+      "PC2-decreasing trajectory"
+    }
+  }
+}
+
+label_trajectory_group_3d <- function(dx, dy, dz) {
+  delta_vec <- c(PC1 = dx, PC2 = dy, PC3 = dz)
+
+  if (any(!is.finite(delta_vec)) || all(delta_vec == 0)) {
+    return("Minimal / mixed shift")
+  }
+
+  dominant_pc <- names(which.max(abs(delta_vec)))
+  dominant_sign <- ifelse(delta_vec[[dominant_pc]] >= 0, "increasing", "decreasing")
+
+  paste(dominant_pc, dominant_sign, "trajectory")
+}
+
+```
+
+## Load data
+
+```{r}
+
+umap_meta <- readRDS("../Data/sk_ser_overall_umap_meta_260614.rds")
+mp <- readr::read_tsv("../Data/k-7_metaprogram_scores.tsv.gz", show_col_types = FALSE)
+ser_immune <- qread("../Data/sk_ser_final_immune_cell_annot_260609.qs")
+
+sample_meta_lookup <- umap_meta %>%
+  select(sample_id, participant_id, tumor_type, treatment_type, disease_timing, unique_id, barcodes) %>%
+  distinct()
+
+mp_wide <- mp %>%
+  pivot_wider(names_from = metaprogram, values_from = mp_score)
+
+umap_meta_mp <- umap_meta %>%
+  left_join(mp_wide, by = c("unique_id", "barcodes"))
+
+meta_imm <- ser_immune@meta.data %>%
+  select(barcodes, unique_id, sample_id, participant_id, tumor_type, immune_final_annot) %>%
+  left_join(
+    sample_meta_lookup %>%
+      select(sample_id, participant_id, tumor_type) %>%
+      distinct(),
+    by = c("sample_id", "participant_id", "tumor_type")
+  )
+
+```
+
+## Build paired tumor features
+
+```{r}
+tumor_feature_sample <- umap_meta_mp %>%
+  filter(tumor_type %in% c("primary", "met")) %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  summarise(
+    n_cells = n(),
+    across(
+      c(
+        MP01, MP02, MP03, MP04, MP05, MP06, MP07,
+        cnv_zscore, chr1_gain_zscore, chr8_gain_zscore,
+        chr12_gain_zscore, chr16_loss_zscore,
+        EF.activated, EF.repressed, EMT.ECM,
+        STAG2.loss, chemo.resistance, ews.multiome
+      ),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    disease_timing = mode_or_na(disease_timing),
+    treatment_type = mode_or_na(treatment_type),
+    tissue_location = mode_or_na(tissue_location),
+    tumor_class = mode_or_na(tumor_class),
+    expression_class = mode_or_na(expression_class),
+    annotation_tier0 = mode_or_na(annotation_tier0),
+    .groups = "drop"
+  )
+
+tumor_feature_participant <- tumor_feature_sample %>%
+  group_by(participant_id, tumor_type) %>%
+  summarise(
+    n_samples = n(),
+    total_cells = sum(n_cells),
+    across(
+      c(
+        MP01, MP02, MP03, MP04, MP05, MP06, MP07,
+        cnv_zscore, chr1_gain_zscore, chr8_gain_zscore,
+        chr12_gain_zscore, chr16_loss_zscore,
+        EF.activated, EF.repressed, EMT.ECM,
+        STAG2.loss, chemo.resistance, ews.multiome
+      ),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    disease_timing = paste(sort(unique(na.omit(disease_timing))), collapse = " | "),
+    treatment_type = paste(sort(unique(na.omit(treatment_type))), collapse = " | "),
+    tissue_location = paste(sort(unique(na.omit(tissue_location))), collapse = " | "),
+    tumor_class = mode_or_na(tumor_class),
+    expression_class = mode_or_na(expression_class),
+    annotation_tier0 = mode_or_na(annotation_tier0),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = tumor_type,
+    values_from = c(
+      n_samples, total_cells,
+      MP01, MP02, MP03, MP04, MP05, MP06, MP07,
+      cnv_zscore, chr1_gain_zscore, chr8_gain_zscore,
+      chr12_gain_zscore, chr16_loss_zscore,
+      EF.activated, EF.repressed, EMT.ECM,
+      STAG2.loss, chemo.resistance, ews.multiome,
+      disease_timing, treatment_type, tissue_location,
+      tumor_class, expression_class, annotation_tier0
+    ),
+    names_sep = "_"
+  ) %>%
+  filter(!is.na(n_samples_primary), !is.na(n_samples_met))
+
+tumor_feature_participant
+
+```
+
+## Build paired immune-composition features
+
+```{r}
+
+immune_sample_freq <- meta_imm %>%
+  filter(
+    tumor_type %in% c("primary", "met"),
+    !is.na(immune_final_annot)
+  ) %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  mutate(total_immune_cells = n()) %>%
+  group_by(sample_id, participant_id, tumor_type, immune_final_annot) %>%
+  summarise(
+    immune_cell_count = n(),
+    total_immune_cells = dplyr::first(total_immune_cells),
+    immune_cell_freq = immune_cell_count / total_immune_cells,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    immune_feature = paste0(
+      "imm_",
+      gsub("_+", "_", gsub("[^A-Za-z0-9]+", "_", immune_final_annot))
+    )
+  )
+
+immune_feature_support <- immune_sample_freq %>%
+  group_by(immune_feature, immune_final_annot) %>%
+  summarise(
+    n_samples = n(),
+    n_participants = n_distinct(participant_id),
+    mean_freq = mean(immune_cell_freq),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_samples), desc(n_participants))
+
+immune_features_keep <- immune_feature_support %>%
+  filter(n_samples >= 20) %>%
+  pull(immune_feature)
+
+immune_feature_participant <- immune_sample_freq %>%
+  filter(immune_feature %in% immune_features_keep) %>%
+  summarise(
+    mean_immune_freq = mean(immune_cell_freq, na.rm = TRUE),
+    .by = c(participant_id, tumor_type, immune_feature)
+  ) %>%
+  pivot_wider(names_from = immune_feature, values_from = mean_immune_freq) %>%
+  pivot_wider(
+    names_from = tumor_type,
+    values_from = starts_with("imm_"),
+    names_sep = "_"
+  )
+
+immune_feature_support
+
+```
+
+## Build joint paired delta table
+
+```{r}
+
+paired_joint <- tumor_feature_participant %>%
+  left_join(immune_feature_participant, by = "participant_id")
+
+tumor_delta_features <- c(
+  "MP01", "MP02", "MP03", "MP04", "MP05", "MP06", "MP07",
+  "cnv_zscore", "chr1_gain_zscore", "chr8_gain_zscore",
+  "chr12_gain_zscore", "chr16_loss_zscore",
+  "EF.activated", "EF.repressed", "EMT.ECM",
+  "STAG2.loss", "chemo.resistance", "ews.multiome"
+)
+
+immune_base_features <- sort(unique(immune_features_keep))
+
+for (feature_name in tumor_delta_features) {
+  paired_joint[[paste0(feature_name, "_delta")]] <-
+    paired_joint[[paste0(feature_name, "_met")]] -
+    paired_joint[[paste0(feature_name, "_primary")]]
+}
+
+for (immune_feature in immune_base_features) {
+  paired_joint[[paste0(immune_feature, "_delta")]] <-
+    paired_joint[[paste0(immune_feature, "_met")]] -
+    paired_joint[[paste0(immune_feature, "_primary")]]
+}
+
+paired_joint
+
+```
+
+## Cohort summary
+
+```{r}
+
+cohort_summary <- tibble(
+  paired_participants = nrow(paired_joint),
+  primary_samples = sum(paired_joint$n_samples_primary),
+  metastatic_samples = sum(paired_joint$n_samples_met),
+  immune_features_kept = length(immune_base_features)
+)
+
+cohort_summary
+
+```
+
+## Build whole-TME trajectory space
+
+```{r}
+
+tme_cell_annotations <- umap_meta_mp %>%
+  mutate(tme_annotation = annotation_tier0) %>%
+  left_join(
+    meta_imm %>%
+      select(sample_id, participant_id, tumor_type, barcodes, unique_id, immune_final_annot),
+    by = c("sample_id", "participant_id", "tumor_type", "barcodes", "unique_id")
+  ) %>%
+  mutate(tme_annotation = ifelse(!is.na(immune_final_annot), immune_final_annot, tme_annotation)) %>%
+  filter(tumor_type %in% c("primary", "met"), !is.na(tme_annotation))
+
+tme_feature_support <- tme_cell_annotations %>%
+  distinct(sample_id, participant_id, tumor_type, tme_annotation) %>%
+  count(tme_annotation, name = "n_samples", sort = TRUE)
+
+tme_features_keep <- tme_feature_support %>%
+  filter(n_samples >= 10) %>%
+  pull(tme_annotation)
+
+paired_sample_tme <- tme_cell_annotations %>%
+  filter(tme_annotation %in% tme_features_keep) %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  mutate(total_tme_cells = n()) %>%
+  group_by(sample_id, participant_id, tumor_type, tme_annotation) %>%
+  summarise(
+    tme_cell_count = n(),
+    total_tme_cells = dplyr::first(total_tme_cells),
+    tme_cell_freq = tme_cell_count / total_tme_cells,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    tme_feature = paste0(
+      "tme_",
+      gsub("_+", "_", gsub("[^A-Za-z0-9]+", "_", tme_annotation))
+    )
+  ) %>%
+  select(sample_id, participant_id, tumor_type, tme_feature, tme_cell_freq) %>%
+  pivot_wider(names_from = tme_feature, values_from = tme_cell_freq) %>%
+  left_join(
+    tumor_feature_sample %>%
+      select(sample_id, participant_id, tumor_type, MP01, MP03, MP07, MP05, MP04, MP02, MP06, cnv_zscore, chemo.resistance),
+    by = c("sample_id", "participant_id", "tumor_type")
+  )
+
+trajectory_features <- grep("^tme_", names(paired_sample_tme), value = TRUE)
+
+trajectory_input <- paired_sample_tme %>%
+  select(sample_id, participant_id, tumor_type, all_of(trajectory_features)) %>%
+  mutate(across(all_of(trajectory_features), ~ replace_na(.x, 0)))
+
+trajectory_pca <- prcomp(
+  trajectory_input %>% select(all_of(trajectory_features)),
+  center = TRUE,
+  scale. = TRUE
+)
+
+trajectory_scores <- trajectory_input %>%
+  select(sample_id, participant_id, tumor_type) %>%
+  bind_cols(as_tibble(trajectory_pca$x[, 1:7])) %>%
+  rename(TME_PC1 = PC1, TME_PC2 = PC2, TME_PC3 = PC3, TME_PC4 = PC4, TME_PC5 = PC5, TME_PC6 = PC6, TME_PC7 = PC7)
+
+trajectory_variance <- summary(trajectory_pca)$importance[2, 1:7]
+
+trajectory_participant <- trajectory_scores %>%
+  left_join(
+    paired_sample_tme %>%
+      select(sample_id, participant_id, tumor_type, MP01, MP03, MP05, MP07, MP04, MP02, MP06, cnv_zscore, chemo.resistance),
+    by = c("sample_id", "participant_id", "tumor_type")
+  ) %>%
+  summarise(
+    TME_PC1 = mean(TME_PC1, na.rm = TRUE),
+    TME_PC2 = mean(TME_PC2, na.rm = TRUE),
+    TME_PC3 = mean(TME_PC3, na.rm = TRUE),
+    TME_PC4 = mean(TME_PC4, na.rm = TRUE),
+    TME_PC5 = mean(TME_PC5, na.rm = TRUE),
+    TME_PC6 = mean(TME_PC6, na.rm = TRUE),
+    TME_PC7 = mean(TME_PC7, na.rm = TRUE),
+    MP04 = mean(MP04, na.rm = TRUE),
+    MP02 = mean(MP02, na.rm = TRUE),
+    MP06 = mean(MP06, na.rm = TRUE),
+    MP01 = mean(MP01, na.rm = TRUE),
+    MP03 = mean(MP03, na.rm = TRUE),
+    MP05 = mean(MP05, na.rm = TRUE),
+    MP07 = mean(MP07, na.rm = TRUE),
+    cnv_zscore = mean(cnv_zscore, na.rm = TRUE),
+    chemo.resistance = mean(chemo.resistance, na.rm = TRUE),
+    .by = c(participant_id, tumor_type)
+  ) %>%
+  pivot_wider(
+    names_from = tumor_type,
+    values_from = c(TME_PC1, TME_PC2, TME_PC3, TME_PC4, TME_PC5, TME_PC6, TME_PC7, MP01, MP03, MP05, MP07, MP04, MP02, MP06, cnv_zscore, chemo.resistance),
+    names_sep = "_"
+  ) %>%
+  filter(!is.na(TME_PC1_primary), !is.na(TME_PC1_met)) %>%
+  mutate(
+    delta_TME_PC1 = TME_PC1_met - TME_PC1_primary,
+    delta_TME_PC2 = TME_PC2_met - TME_PC2_primary,
+    delta_TME_PC3 = TME_PC3_met - TME_PC3_primary,
+    delta_TME_PC4 = TME_PC4_met - TME_PC4_primary,
+    delta_TME_PC5 = TME_PC5_met - TME_PC5_primary,
+    delta_TME_PC6 = TME_PC6_met - TME_PC6_primary,
+    delta_TME_PC7 = TME_PC7_met - TME_PC7_primary,
+    tme_path_length = sqrt((TME_PC1_met - TME_PC1_primary)^2 + (TME_PC2_met - TME_PC2_primary)^2),
+    tme_path_length_pc12 = sqrt((TME_PC1_met - TME_PC2_primary)^2 + (TME_PC1_met - TME_PC2_primary)^2),
+    tme_path_length_pc13 = sqrt((TME_PC1_met - TME_PC1_primary)^2 + (TME_PC3_met - TME_PC3_primary)^2),
+    tme_path_length_pc14 = sqrt((TME_PC1_met - TME_PC1_primary)^2 + (TME_PC4_met - TME_PC4_primary)^2),
+    tme_path_length_pc15 = sqrt((TME_PC1_met - TME_PC1_primary)^2 + (TME_PC5_met - TME_PC5_primary)^2),
+    tme_path_length_pc16 = sqrt((TME_PC1_met - TME_PC1_primary)^2 + (TME_PC6_met - TME_PC6_primary)^2),
+    tme_path_length_pc17 = sqrt((TME_PC1_met - TME_PC1_primary)^2 + (TME_PC7_met - TME_PC7_primary)^2),
+    tme_path_length_pc23 = sqrt((TME_PC2_met - TME_PC2_primary)^2 + (TME_PC3_met - TME_PC3_primary)^2),
+    tme_path_length_pc24 = sqrt((TME_PC2_met - TME_PC2_primary)^2 + (TME_PC4_met - TME_PC4_primary)^2),
+    tme_path_length_pc25 = sqrt((TME_PC2_met - TME_PC2_primary)^2 + (TME_PC5_met - TME_PC5_primary)^2),
+    tme_path_length_pc26 = sqrt((TME_PC2_met - TME_PC2_primary)^2 + (TME_PC6_met - TME_PC6_primary)^2),
+    tme_path_length_pc27 = sqrt((TME_PC2_met - TME_PC2_primary)^2 + (TME_PC7_met - TME_PC7_primary)^2),
+    tme_path_length_pc34 = sqrt((TME_PC3_met - TME_PC3_primary)^2 + (TME_PC4_met - TME_PC4_primary)^2),
+    tme_path_length_pc35 = sqrt((TME_PC3_met - TME_PC3_primary)^2 + (TME_PC5_met - TME_PC5_primary)^2),
+    tme_path_length_pc36 = sqrt((TME_PC3_met - TME_PC3_primary)^2 + (TME_PC6_met - TME_PC6_primary)^2),
+    tme_path_length_pc37 = sqrt((TME_PC3_met - TME_PC3_primary)^2 + (TME_PC7_met - TME_PC7_primary)^2),
+    tme_path_length_pc45 = sqrt((TME_PC4_met - TME_PC4_primary)^2 + (TME_PC5_met - TME_PC5_primary)^2),
+    tme_path_length_pc46 = sqrt((TME_PC4_met - TME_PC4_primary)^2 + (TME_PC6_met - TME_PC6_primary)^2),
+    tme_path_length_pc47 = sqrt((TME_PC4_met - TME_PC4_primary)^2 + (TME_PC7_met - TME_PC7_primary)^2),
+    tme_path_length_pc56 = sqrt((TME_PC5_met - TME_PC5_primary)^2 + (TME_PC6_met - TME_PC6_primary)^2),
+    tme_path_length_pc57 = sqrt((TME_PC5_met - TME_PC5_primary)^2 + (TME_PC7_met - TME_PC7_primary)^2),
+    tme_path_length_pc67 = sqrt((TME_PC6_met - TME_PC6_primary)^2 + (TME_PC7_met - TME_PC7_primary)^2),
+    tme_path_length_pc123 = sqrt(delta_TME_PC1^2 + delta_TME_PC2^2 + delta_TME_PC3^2),
+    tme_path_length_pc1234 = sqrt(delta_TME_PC1^2 + delta_TME_PC2^2 + delta_TME_PC3^2 + delta_TME_PC4^2),
+    tme_path_length_pc12345 = sqrt(delta_TME_PC1^2 + delta_TME_PC2^2 + delta_TME_PC3^2 + delta_TME_PC4^2 + delta_TME_PC5^2),
+    tme_path_length_pc123456 = sqrt(delta_TME_PC1^2 + delta_TME_PC2^2 + delta_TME_PC3^2 + delta_TME_PC4^2 + delta_TME_PC5^2 + delta_TME_PC6^2),
+    tme_path_length_pc1234567 = sqrt(delta_TME_PC1^2 + delta_TME_PC2^2 + delta_TME_PC3^2 + delta_TME_PC4^2 + delta_TME_PC5^2 + delta_TME_PC6^2 + delta_TME_PC7^2),
+    MP01_delta = MP01_met - MP01_primary,
+    MP03_delta = MP03_met - MP03_primary,
+    MP05_delta = MP05_met - MP05_primary,
+    MP04_delta = MP04_met - MP04_primary,
+    MP02_delta = MP02_met - MP02_primary,
+    MP06_delta = MP06_met - MP06_primary,
+    MP07_delta = MP07_met - MP07_primary,
+    cnv_delta = cnv_zscore_met - cnv_zscore_primary,
+    chemo_resistance_delta = chemo.resistance_met - chemo.resistance_primary
+  )
+
+trajectory_participant
+
+```
+
+```{r}
+
+trajectory_joint <- paired_joint %>%
+  left_join(
+    trajectory_participant %>%
+      select(
+        participant_id,
+        delta_TME_PC1,
+        delta_TME_PC2,
+        delta_TME_PC3,
+        delta_TME_PC4,
+        tme_path_length,
+        tme_path_length_pc12,
+        tme_path_length_pc123,
+        tme_path_length_pc1234,
+        tme_path_length_pc12345,
+        tme_path_length_pc123456,
+        tme_path_length_pc1234567,
+        tme_path_length_pc13,
+        tme_path_length_pc14,
+        tme_path_length_pc15,
+        tme_path_length_pc16,
+        tme_path_length_pc17,
+        tme_path_length_pc23,
+        tme_path_length_pc24,
+        tme_path_length_pc34,
+        tme_path_length_pc35,
+        tme_path_length_pc36,
+        tme_path_length_pc37,
+        tme_path_length_pc45,
+        tme_path_length_pc46,
+        tme_path_length_pc47,
+        tme_path_length_pc56,
+        tme_path_length_pc57
+      ),
+    by = "participant_id"
+  )
+
+```
+
+## Group patients into evolutionary trajectories
+
+```{r}
+
+trajectory_vector_cols <- c("delta_TME_PC1", "delta_TME_PC2", "delta_TME_PC3")
+
+trajectory_vector_mat <- trajectory_participant %>%
+  select(all_of(trajectory_vector_cols)) %>%
+  as.matrix()
+
+trajectory_grouping <- choose_cosine_pam_k(
+  trajectory_vector_mat,
+  max_k = min(6, nrow(trajectory_participant) - 1)
+)
+
+trajectory_cluster_silhouette <- trajectory_grouping$silhouette_tbl
+
+if (trajectory_grouping$best_k == 1 || is.null(trajectory_grouping$pam_fit)) {
+  trajectory_participant <- trajectory_participant %>%
+    mutate(
+      trajectory_cluster = 1L,
+      trajectory_family = "Shared trajectory family",
+      trajectory_magnitude_group = case_when(
+        tme_path_length_pc123 == 0 ~ "Minimal shift",
+        TRUE ~ "Observed shift"
+      )
+    )
+} else {
+  trajectory_participant <- trajectory_participant %>%
+    mutate(trajectory_cluster = trajectory_grouping$pam_fit$clustering) %>%
+    group_by(trajectory_cluster) %>%
+    mutate(
+      trajectory_family = label_trajectory_group_3d(
+        mean(delta_TME_PC1, na.rm = TRUE),
+        mean(delta_TME_PC2, na.rm = TRUE),
+        mean(delta_TME_PC3, na.rm = TRUE)
+      )
+    ) %>%
+    ungroup() %>%
+    mutate(
+      trajectory_magnitude_group = ntile(tme_path_length_pc123, 3),
+      trajectory_magnitude_group = recode(
+        trajectory_magnitude_group,
+        `1` = "Short-range shift",
+        `2` = "Intermediate shift",
+        `3` = "Long-range shift"
+      )
+    )
+}
+
+trajectory_participant <- trajectory_participant %>%
+  mutate(
+    trajectory_cluster = factor(trajectory_cluster),
+    trajectory_label = paste(trajectory_family, trajectory_magnitude_group, sep = " | ")
+  )
+
+trajectory_joint <- trajectory_joint %>%
+  select(-any_of(c("trajectory_cluster", "trajectory_family", "trajectory_magnitude_group", "trajectory_label"))) %>%
+  left_join(
+    trajectory_participant %>%
+      select(participant_id, trajectory_cluster, trajectory_family, trajectory_magnitude_group, trajectory_label),
+    by = "participant_id"
+  )
+
+trajectory_cluster_summary <- trajectory_participant %>%
+  group_by(trajectory_cluster, trajectory_family) %>%
+  summarise(
+    n_participants = n(),
+    mean_tme_path_length_pc123 = mean(tme_path_length_pc123, na.rm = TRUE),
+    median_tme_path_length_pc123 = median(tme_path_length_pc123, na.rm = TRUE),
+    mean_delta_TME_PC1 = mean(delta_TME_PC1, na.rm = TRUE),
+    mean_delta_TME_PC2 = mean(delta_TME_PC2, na.rm = TRUE),
+    mean_delta_TME_PC3 = mean(delta_TME_PC3, na.rm = TRUE),
+    mean_MP04_delta = mean(MP04_delta, na.rm = TRUE),
+    mean_cnv_delta = mean(cnv_delta, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_participants), desc(mean_tme_path_length_pc123))
+
+trajectory_cluster_summary
+trajectory_cluster_silhouette
+
+```
+
+## Proritize by path length in PCs
+
+```{r}
+
+## Prioritize PC directions
+colnames(trajectory_joint)
+
+prioritized_path_lengths <- trajectory_joint %>%
+  select(trajectory_cluster,
+        tme_path_length_pc12,
+        tme_path_length_pc13,
+        tme_path_length_pc14,
+        tme_path_length_pc15,
+        tme_path_length_pc16,
+        tme_path_length_pc17,
+        tme_path_length_pc23,
+        tme_path_length_pc24,
+        tme_path_length_pc34,
+        tme_path_length_pc35,
+        tme_path_length_pc36,
+        tme_path_length_pc37,
+        tme_path_length_pc45,
+        tme_path_length_pc46,
+        tme_path_length_pc47,
+        tme_path_length_pc56,
+        tme_path_length_pc57) %>%
+  gather(paths,values,-trajectory_cluster) %>%
+  group_by(paths,trajectory_cluster) %>%
+  summarize(mean_vals=mean(values)) %>%
+  group_by(trajectory_cluster) %>%
+  top_n(2,mean_vals) %>%
+  ungroup() %>%
+  arrange(trajectory_cluster,desc(mean_vals))
+
+prioritized_path_lengths 
+
+```
+
+## Plot trajectory groups
+
+```{r}
+
+plot_grouped_trajectory_panel <- function(data, x_primary, y_primary, x_met, y_met, x_label, y_label, subtitle_text) {
+  ggplot(data) +
+    geom_segment(
+      aes(
+        x = .data[[x_primary]],
+        y = .data[[y_primary]],
+        xend = .data[[x_met]],
+        yend = .data[[y_met]],
+        colour = trajectory_cluster,
+        linewidth = tme_path_length_pc1234567
+      ),
+      alpha = 0.82,
+      arrow = arrow(length = grid::unit(0.12, "inches"), type = "closed")
+    ) +
+    geom_point(
+      aes(x = .data[[x_primary]], y = .data[[y_primary]]),
+      shape = 21,
+      fill = "white",
+      colour = "grey30",
+      size = 2.2,
+      stroke = 0.9
+    ) +
+    geom_point(
+      aes(x = .data[[x_met]], y = .data[[y_met]], fill = trajectory_cluster),
+      shape = 21,
+      colour = "black",
+      size = 2.5,
+      stroke = 0.4
+    ) +
+    scale_linewidth_continuous(range = c(0.5, 1.8), guide = "none") +
+    labs(
+      subtitle = subtitle_text,
+      x = x_label,
+      y = y_label,
+      colour = "Trajectory cluster",
+      fill = "Trajectory cluster"
+    ) +
+    theme_bw(base_size=17,base_family="Helvetica")
+}
+
+trajectory_group_plot_pc12 <- plot_grouped_trajectory_panel(
+  trajectory_participant,
+  "TME_PC1_primary", "TME_PC2_primary", "TME_PC1_met", "TME_PC2_met",
+  "Whole-TME PC1",
+  "Whole-TME PC2",
+  "PC1/PC2 view of grouped participant-level TME trajectories"
+)
+
+trajectory_group_plot_pc13 <- plot_grouped_trajectory_panel(
+  trajectory_participant,
+  "TME_PC1_primary", "TME_PC3_primary", "TME_PC1_met", "TME_PC3_met",
+  "Whole-TME PC1",
+  "Whole-TME PC3",
+  "PC1/PC3 view of grouped participant-level TME trajectories"
+)
+
+trajectory_group_plot_pc23 <- plot_grouped_trajectory_panel(
+  trajectory_participant,
+  "TME_PC2_primary", "TME_PC3_primary", "TME_PC2_met", "TME_PC3_met",
+  "Whole-TME PC2",
+  "Whole-TME PC3",
+  "PC2/PC3 view of grouped participant-level TME trajectories"
+)
+
+trajectory_group_plot <- trajectory_group_plot_pc13 + trajectory_group_plot_pc23 +
+  plot_annotation(
+    title = "Patient evolutionary trajectory groups in whole-TME PCA space",
+    subtitle = glue::glue(
+      "Cosine-distance PAM clustering on PC1-PC3 primary-to-met trajectory vectors; selected k = {n_distinct(trajectory_participant$trajectory_cluster)}"
+    )
+  )
+
+```
+
+
+## Compare tumor evolution across trajectory groups
+
+```{r}
+
+trajectory_group_tumor_summary <- trajectory_participant %>%
+  select(
+    participant_id,
+    trajectory_cluster,
+    trajectory_family,
+    trajectory_magnitude_group,
+    MP04_delta,
+    MP02_delta,
+    MP06_delta,
+    cnv_delta,
+    chemo_resistance_delta
+  ) %>%
+  pivot_longer(
+    cols = c(MP04_delta, MP02_delta, MP06_delta, cnv_delta, chemo_resistance_delta),
+    names_to = "tumor_metric",
+    values_to = "tumor_delta"
+  ) %>%
+  group_by(trajectory_cluster, trajectory_family, tumor_metric) %>%
+  summarise(
+    n_participants = n(),
+    mean_tumor_delta = mean(tumor_delta, na.rm = TRUE),
+    median_tumor_delta = median(tumor_delta, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(tumor_metric, desc(abs(mean_tumor_delta)))
+
+trajectory_group_tumor_summary
+
+```
+
+## Compare trajectory groups for specific features 
+
+```{r}
+
+trajectory_group_tumor_plot <- trajectory_participant %>%
+  select(
+    participant_id,
+    trajectory_cluster,
+    trajectory_family,
+    MP01_delta,
+    MP03_delta,
+    MP05_delta,
+    MP07_delta,
+    MP04_delta,
+    MP02_delta,
+    MP06_delta,
+    cnv_delta,
+    chemo_resistance_delta
+  ) %>%
+  pivot_longer(
+    cols = c(MP01_delta, MP03_delta, MP05_delta, MP07_delta, MP04_delta, MP02_delta, MP06_delta, cnv_delta, chemo_resistance_delta),
+    names_to = "tumor_metric",
+    values_to = "tumor_delta"
+  ) %>%
+  ggplot(aes(x = trajectory_cluster, y = tumor_delta, fill = trajectory_cluster)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey70") +
+  geom_boxplot(alpha = 0.75, outlier.shape = NA) +
+  geom_jitter(width = 0.12, size = 1.8, alpha = 0.85) +
+  facet_wrap(~ tumor_metric, scales = "free_y") +
+  labs(
+    title = "Tumor evolution stratified by patient trajectory group",
+    subtitle = "Grouping is defined from TME trajectory vectors, then projected back onto tumor-state deltas",
+    x = "Trajectory cluster",
+    y = "Tumor delta (met - primary)",
+    fill = "Trajectory cluster"
+  ) +
+  theme_bw(base_size=17,base_family="Helvetica")
+
+
+```
+
+## Trajectory group statistics 
+
+```{r}
+
+trajectory_participant %>%
+  select(
+    participant_id,
+    trajectory_cluster,
+    trajectory_family,
+    MP01_delta,
+    MP05_delta,
+    MP03_delta,
+    MP07_delta,
+    MP04_delta,
+    MP02_delta,
+    MP06_delta,
+    cnv_delta,
+    chemo_resistance_delta
+  ) %>%
+  pivot_longer(
+    cols = c(MP01_delta, MP05_delta, MP03_delta, MP07_delta, MP04_delta, MP02_delta, MP06_delta, cnv_delta, chemo_resistance_delta),
+    names_to = "tumor_metric",
+    values_to = "tumor_delta"
+  ) %>%
+  split(.$tumor_metric) %>%
+  lapply(.,function(x) {
+    lm(tumor_delta~as.factor(trajectory_cluster)-1,data=x) %>%
+      summary()
+  })
+
+```
+
+## Quantify tumor and immune deltas separately
+
+```{r}
+
+tumor_delta_summary <- lapply(tumor_delta_features, function(feature_name) {
+  delta_values <- paired_joint[[paste0(feature_name, "_delta")]]
+
+  tibble(
+    feature = feature_name,
+    n_pairs = sum(is.finite(delta_values)),
+    mean_delta = mean(delta_values, na.rm = TRUE),
+    median_delta = median(delta_values, na.rm = TRUE),
+    positive_delta_fraction = mean(delta_values > 0, na.rm = TRUE)
+  )
+}) %>%
+  bind_rows() %>%
+  arrange(desc(abs(mean_delta)))
+
+immune_delta_summary <- lapply(immune_base_features, function(feature_name) {
+  delta_values <- paired_joint[[paste0(feature_name, "_delta")]]
+
+  tibble(
+    feature = feature_name,
+    n_pairs = sum(is.finite(delta_values)),
+    mean_delta = mean(delta_values, na.rm = TRUE),
+    median_delta = median(delta_values, na.rm = TRUE),
+    positive_delta_fraction = mean(delta_values > 0, na.rm = TRUE)
+  )
+}) %>%
+  bind_rows() %>%
+  left_join(immune_feature_support, by = c("feature" = "immune_feature")) %>%
+  arrange(desc(abs(mean_delta)))
+
+tumor_delta_summary
+immune_delta_summary
+
+```
+
+## Evaluate coupled tumor-immune evolution
+
+```{r}
+
+tumor_delta_cols <- paste0(tumor_delta_features, "_delta")
+immune_delta_cols <- paste0(immune_base_features, "_delta")
+
+coupled_shift_results <- lapply(tumor_delta_cols, function(tumor_col) {
+  lapply(immune_delta_cols, function(immune_col) {
+    coupled_dat <- paired_joint %>%
+      select(participant_id, all_of(tumor_col), all_of(immune_col)) %>%
+      rename(tumor_delta = all_of(tumor_col), immune_delta = all_of(immune_col)) %>%
+      filter(!is.na(tumor_delta), !is.na(immune_delta))
+
+    if (nrow(coupled_dat) < 4 || dplyr::n_distinct(coupled_dat$tumor_delta) < 2 || dplyr::n_distinct(coupled_dat$immune_delta) < 2) {
+      return(
+        tibble(
+          tumor_feature = gsub("_delta$", "", tumor_col),
+          immune_feature = gsub("_delta$", "", immune_col),
+          n_pairs = nrow(coupled_dat),
+          correlation = NA_real_,
+          p_value = NA_real_
+        )
+      )
+    }
+
+    cor_res <- cor.test(coupled_dat$tumor_delta, coupled_dat$immune_delta)
+
+    tibble(
+      tumor_feature = gsub("_delta$", "", tumor_col),
+      immune_feature = gsub("_delta$", "", immune_col),
+      n_pairs = nrow(coupled_dat),
+      correlation = unname(cor_res$estimate),
+      p_value = cor_res$p.value
+    )
+  }) %>%
+    bind_rows()
+}) %>%
+  bind_rows() %>%
+  left_join(
+    immune_feature_support %>%
+      select(immune_feature, immune_final_annot, n_samples, n_participants),
+    by = "immune_feature"
+  ) %>%
+  arrange(p_value, desc(abs(correlation)))
+
+coupled_shift_results
+
+```
+
+
+## Compare trajectory metrics with tumor evolution
+
+```{r}
+
+trajectory_summary <- tibble(
+  correlation_tme_path_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length, trajectory_participant$MP04_delta)$estimate[[1]],
+  correlation_tme_path_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length, trajectory_participant$MP02_delta)$estimate[[1]],
+  correlation_tme_path_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length, trajectory_participant$cnv_delta)$estimate[[1]],
+  correlation_tme_path_pc13_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc13, trajectory_participant$MP04_delta)$estimate[[1]],
+  correlation_tme_path_pc14_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc14, trajectory_participant$MP04_delta)$estimate[[1]],
+  correlation_tme_path_pc23_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc23, trajectory_participant$MP04_delta)$estimate[[1]],
+  correlation_tme_path_pc24_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc24, trajectory_participant$MP04_delta)$estimate[[1]],
+  correlation_tme_path_pc34_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc34, trajectory_participant$MP04_delta)$estimate[[1]],
+  correlation_tme_path_pc13_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc13, trajectory_participant$MP02_delta)$estimate[[1]],
+  correlation_tme_path_pc14_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc14, trajectory_participant$MP02_delta)$estimate[[1]],
+  correlation_tme_path_pc23_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc23, trajectory_participant$MP02_delta)$estimate[[1]],
+  correlation_tme_path_pc24_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc24, trajectory_participant$MP02_delta)$estimate[[1]],
+  correlation_tme_path_pc34_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc34, trajectory_participant$MP02_delta)$estimate[[1]],
+  correlation_tme_path_pc13_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc13, trajectory_participant$cnv_delta)$estimate[[1]],
+  correlation_tme_path_pc14_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc14, trajectory_participant$cnv_delta)$estimate[[1]],
+  correlation_tme_path_pc23_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc23, trajectory_participant$cnv_delta)$estimate[[1]],
+  correlation_tme_path_pc24_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc24, trajectory_participant$cnv_delta)$estimate[[1]],
+  correlation_tme_path_pc34_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc34, trajectory_participant$cnv_delta)$estimate[[1]],
+  p_tme_path_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length, trajectory_participant$MP04_delta)$p.value,
+  p_tme_path_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length, trajectory_participant$MP02_delta)$p.value,
+  p_tme_path_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length, trajectory_participant$cnv_delta)$p.value,
+  p_tme_path_pc13_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc13, trajectory_participant$MP04_delta)$p.value,
+  p_tme_path_pc14_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc14, trajectory_participant$MP04_delta)$p.value,
+  p_tme_path_pc23_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc23, trajectory_participant$MP04_delta)$p.value,
+  p_tme_path_pc24_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc24, trajectory_participant$MP04_delta)$p.value,
+  p_tme_path_pc34_vs_mp04_delta = cor.test(trajectory_participant$tme_path_length_pc34, trajectory_participant$MP04_delta)$p.value,
+  p_tme_path_pc13_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc13, trajectory_participant$MP02_delta)$p.value,
+  p_tme_path_pc14_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc14, trajectory_participant$MP02_delta)$p.value,
+  p_tme_path_pc23_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc23, trajectory_participant$MP02_delta)$p.value,
+  p_tme_path_pc24_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc24, trajectory_participant$MP02_delta)$p.value,
+  p_tme_path_pc34_vs_mp02_delta = cor.test(trajectory_participant$tme_path_length_pc34, trajectory_participant$MP02_delta)$p.value,
+  p_tme_path_pc13_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc13, trajectory_participant$cnv_delta)$p.value,
+  p_tme_path_pc14_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc14, trajectory_participant$cnv_delta)$p.value,
+  p_tme_path_pc23_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc23, trajectory_participant$cnv_delta)$p.value,
+  p_tme_path_pc24_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc24, trajectory_participant$cnv_delta)$p.value,
+  p_tme_path_pc34_vs_cnv_delta = cor.test(trajectory_participant$tme_path_length_pc34, trajectory_participant$cnv_delta)$p.value
+)
+
+trajectory_summary
+
+```
+
+```{r}
+
+trajectory_metric_plot_dat <- trajectory_participant %>%
+  select(participant_id, tme_path_length, tme_path_length_pc34, MP04_delta, MP02_delta, MP06_delta, cnv_delta, chemo_resistance_delta) %>%
+  pivot_longer(
+    cols = c(MP04_delta, MP02_delta, MP06_delta, cnv_delta, chemo_resistance_delta),
+    names_to = "tumor_metric",
+    values_to = "tumor_delta"
+  )
+
+trajectory_metric_plot <- trajectory_metric_plot_dat %>%
+  ggplot(aes(x = tme_path_length, y = tumor_delta)) +
+  geom_point(size = 2.2, colour = figure2_teal) +
+  geom_smooth(method = "lm", se = FALSE, colour = figure2_purple, linewidth = 0.7) +
+  facet_wrap(~ tumor_metric, scales = "free_y") +
+  labs(
+    title = "How far the whole TME moves versus how much the tumor changes",
+    x = "Trajectory length in whole-TME PCA space",
+    y = "Tumor delta (met - primary)"
+  ) +
+  theme_bw(base_size=17,base_family="Helvetica")
+
+```
+
+## Construction plot components 
+
+```{r}
+
+pca_x <- data.frame(trajectory_input,trajectory_pca$x) %>%
+  left_join(trajectory_participant %>% select(participant_id,trajectory_cluster) %>% distinct(),by="participant_id")
+pca_var <- data.frame(pc=paste("PC ",1:10,sep=""),sdev=trajectory_pca$sdev[1:10])
+pca_var <- pca_var[c(1,3:9,2),]
+
+p1 <- pca_x %>%
+  ggplot(.,aes(x=PC1,y=PC3,color=tumor_type)) +
+  geom_point() +
+  facet_wrap(~tumor_type)
+
+p2 <- pca_var %>%
+  ggplot(.,aes(x=pc,y=sdev)) +
+  geom_point() 
+
+pca_x %>%
+  select(tumor_type,all_of(paste("PC",1:7,sep=""))) %>%
+  gather(pcs,values,-tumor_type) %>%
+  group_by(tumor_type,pcs) %>%
+  summarize(mean_val=mean(values)) %>%
+  ungroup() %>%
+  spread(tumor_type,mean_val) %>%
+  mutate(diff=met-primary) %>%
+  mutate(abs_diff=abs(diff)) %>%
+  top_n(3,abs_diff) 
+
+
+pca_x %>%
+  select(tumor_type,trajectory_cluster,all_of(paste("PC",1:7,sep=""))) %>%
+  gather(pcs,values,-tumor_type,-trajectory_cluster) %>%
+  group_by(tumor_type,pcs,trajectory_cluster) %>%
+  summarize(mean_val=mean(values)) %>%
+  ungroup() %>%
+  spread(tumor_type,mean_val) %>%
+  mutate(diff=met-primary) %>%
+  mutate(abs_diff=abs(diff)) %>%
+  filter(!is.na(trajectory_cluster)) %>%
+  group_by(trajectory_cluster) %>%
+  top_n(2,abs_diff) %>%
+  arrange(trajectory_cluster)
+
+p3_l <- plot_grouped_trajectory_panel(
+  trajectory_participant,
+  "TME_PC1_primary", "TME_PC2_primary", "TME_PC1_met", "TME_PC2_met",
+  "Whole-TME PC1",
+  "Whole-TME PC2",
+  "PC1/PC2 view of trajectory 1"
+)
+
+p3_legend <- ggplotify::as.ggplot(cowplot::get_legend(p3_l))
+
+p3 <- plot_grouped_trajectory_panel(
+  trajectory_participant,
+  "TME_PC1_primary", "TME_PC2_primary", "TME_PC1_met", "TME_PC2_met",
+  "Whole-TME PC1",
+  "Whole-TME PC2",
+  "PC1/PC2 view of trajectory 1"
+) + theme(legend.position="none")
+
+p4 <- plot_grouped_trajectory_panel(
+  trajectory_participant,
+  "TME_PC3_primary", "TME_PC4_primary", "TME_PC3_met", "TME_PC4_met",
+  "Whole-TME PC3",
+  "Whole-TME PC5",
+  "PC3/PC5 view of trajectory 2"
+) + theme(legend.position="none")
+
+p5 <- plot_grouped_trajectory_panel(
+  trajectory_participant,
+  "TME_PC2_primary", "TME_PC4_primary", "TME_PC2_met", "TME_PC4_met",
+  "Whole-TME PC2",
+  "Whole-TME PC4",
+  "PC2/PC4 view of trajectory 3"
+) + theme(legend.position="none")
+
+p6 <- plot_grouped_trajectory_panel(
+  trajectory_participant,
+  "TME_PC1_primary", "TME_PC4_primary", "TME_PC1_met", "TME_PC4_met",
+  "Whole-TME PC1",
+  "Whole-TME PC4",
+  "PC1/PC4 view of trajectory 4"
+) + theme(legend.position="none")
+
+```
+
+## Plotting mean trajectories 
+
+```{r}
+
+## First trajectory
+test1 <- trajectory_participant %>%
+  select(TME_PC1_primary, TME_PC2_primary, TME_PC1_met, TME_PC2_met,trajectory_cluster) %>%
+  group_by(trajectory_cluster) %>%
+  summarise(
+    across(
+      c(
+        TME_PC1_primary, TME_PC2_primary, TME_PC1_met, TME_PC2_met
+      ),
+      list(
+        mean = ~ median(.x, na.rm = TRUE),
+        sd = ~ IQR(.x, na.rm = TRUE)
+      )
+    )
+  )
+
+test1$tme_path_length_pc1234567 <- mean(trajectory_participant$tme_path_length_pc1234567)
+colnames(test1) <- gsub("_mean","",colnames(test1))
+
+test1$primary_x_min <- test1$TME_PC1_primary - test1$TME_PC1_primary_sd
+test1$primary_x_max <- test1$TME_PC1_primary + test1$TME_PC1_primary_sd
+test1$primary_y_min <- test1$TME_PC2_primary - test1$TME_PC2_primary_sd
+test1$primary_y_max <- test1$TME_PC2_primary + test1$TME_PC2_primary_sd
+test1$met_x_min <- test1$TME_PC1_met - test1$TME_PC1_met_sd
+test1$met_x_max <- test1$TME_PC1_met + test1$TME_PC1_met_sd
+test1$met_y_min <- test1$TME_PC2_met - test1$TME_PC2_met_sd
+test1$met_y_max <- test1$TME_PC2_met + test1$TME_PC2_met_sd
+
+## Second trajectory 
+test2 <- trajectory_participant %>%
+  select(TME_PC3_primary, TME_PC5_primary, TME_PC3_met, TME_PC5_met,trajectory_cluster) %>%
+  group_by(trajectory_cluster) %>%
+  summarise(
+    across(
+      c(
+        TME_PC3_primary, TME_PC5_primary, TME_PC3_met, TME_PC5_met
+      ),
+      list(
+        mean = ~ median(.x, na.rm = TRUE),
+        sd = ~ IQR(.x, na.rm = TRUE)
+      )
+    )
+  )
+
+test2$tme_path_length_pc1234567 <- mean(trajectory_participant$tme_path_length_pc1234567)
+colnames(test2) <- gsub("_mean","",colnames(test2))
+
+test2$primary_x_min <- test2$TME_PC3_primary - test2$TME_PC3_primary_sd
+test2$primary_x_max <- test2$TME_PC3_primary + test2$TME_PC3_primary_sd
+test2$primary_y_min <- test2$TME_PC5_primary - test2$TME_PC5_primary_sd
+test2$primary_y_max <- test2$TME_PC5_primary + test2$TME_PC5_primary_sd
+test2$met_x_min <- test2$TME_PC3_met - test2$TME_PC3_met_sd
+test2$met_x_max <- test2$TME_PC3_met + test2$TME_PC3_met_sd
+test2$met_y_min <- test2$TME_PC5_met - test2$TME_PC5_met_sd
+test2$met_y_max <- test2$TME_PC5_met + test2$TME_PC5_met_sd
+
+## Third trajectory 
+test3 <- trajectory_participant %>%
+  select(TME_PC2_primary, TME_PC4_primary, TME_PC2_met, TME_PC4_met,trajectory_cluster) %>%
+  group_by(trajectory_cluster) %>%
+  summarise(
+    across(
+      c(
+        TME_PC2_primary, TME_PC4_primary, TME_PC2_met, TME_PC4_met
+      ),
+      list(
+        mean = ~ median(.x, na.rm = TRUE),
+        sd = ~ IQR(.x, na.rm = TRUE)
+      )
+    )
+  )
+
+test3$tme_path_length_pc1234567 <- mean(trajectory_participant$tme_path_length_pc1234567)
+colnames(test3) <- gsub("_mean","",colnames(test3))
+
+test3$primary_x_min <- test3$TME_PC2_primary - test3$TME_PC2_primary_sd
+test3$primary_x_max <- test3$TME_PC2_primary + test3$TME_PC2_primary_sd
+test3$primary_y_min <- test3$TME_PC4_primary - test3$TME_PC4_primary_sd
+test3$primary_y_max <- test3$TME_PC4_primary + test3$TME_PC4_primary_sd
+test3$met_x_min <- test3$TME_PC2_met - test3$TME_PC2_met_sd
+test3$met_x_max <- test3$TME_PC2_met + test3$TME_PC2_met_sd
+test3$met_y_min <- test3$TME_PC4_met - test3$TME_PC4_met_sd
+test3$met_y_max <- test3$TME_PC4_met + test3$TME_PC4_met_sd
+
+## Fourth trajectory 
+test4 <- trajectory_participant %>%
+  select(TME_PC1_primary, TME_PC4_primary, TME_PC1_met, TME_PC4_met,trajectory_cluster) %>%
+  group_by(trajectory_cluster) %>%
+  summarise(
+    across(
+      c(
+        TME_PC1_primary, TME_PC4_primary, TME_PC1_met, TME_PC4_met
+      ),
+      list(
+        mean = ~ median(.x, na.rm = TRUE),
+        sd = ~ IQR(.x, na.rm = TRUE)
+      )
+    )
+  )
+  
+test4$tme_path_length_pc1234567 <- mean(trajectory_participant$tme_path_length_pc1234567)
+colnames(test4) <- gsub("_mean","",colnames(test4))
+
+test4$primary_x_min <- test4$TME_PC1_primary - test4$TME_PC1_primary_sd
+test4$primary_x_max <- test4$TME_PC1_primary + test4$TME_PC1_primary_sd
+test4$primary_y_min <- test4$TME_PC4_primary - test4$TME_PC4_primary_sd
+test4$primary_y_max <- test4$TME_PC4_primary + test4$TME_PC4_primary_sd
+test4$met_x_min <- test4$TME_PC1_met - test4$TME_PC1_met_sd
+test4$met_x_max <- test4$TME_PC1_met + test4$TME_PC1_met_sd
+test4$met_y_min <- test4$TME_PC4_met - test4$TME_PC4_met_sd
+test4$met_y_max <- test4$TME_PC4_met + test4$TME_PC4_met_sd
+ 
+```
+
+## Plotting median trajectories 
+
+```{r}
+
+## New custom plotting function
+plot_grouped_trajectory_panel2 <- function(data, x_primary, y_primary, x_met, y_met, 
+                                           x_primary_min, x_primary_max, y_primary_min, y_primary_max,
+                                           x_met_min, x_met_max, y_met_min, y_met_max,
+                                           x_label, y_label, subtitle_text) {
+  ggplot(data) +
+    geom_segment(
+      aes(
+        x = .data[[x_primary]],
+        y = .data[[y_primary]],
+        xend = .data[[x_met]],
+        yend = .data[[y_met]],
+        colour = trajectory_cluster,
+        linewidth = tme_path_length_pc1234567
+      ),
+      alpha = 0.82,
+      arrow = arrow(length = grid::unit(0.12, "inches"), type = "closed")
+    ) +
+    geom_point(
+      aes(x = .data[[x_primary]], y = .data[[y_primary]]),
+      shape = 21,
+      fill = "white",
+      colour = "grey30",
+      size = 2.2,
+      stroke = 0.9
+    ) +
+    geom_point(
+      aes(x = .data[[x_met]], y = .data[[y_met]], fill = trajectory_cluster),
+      shape = 21,
+      colour = "black",
+      size = 2.5,
+      stroke = 0.4
+    ) +
+    # geom_segment(
+    #   aes(x = .data[[x_primary_min]], xend=.data[[x_primary_max]],
+    #       y= .data[[y_primary]], yend=.data[[y_primary]]
+    #       )
+    # ) +
+    # geom_segment(
+    #   aes(x = .data[[x_primary]], xend=.data[[x_primary]],
+    #       y= .data[[y_primary_min]], yend=.data[[y_primary_max]]
+    #       )
+    # ) +
+    # geom_segment(
+    #   aes(x = .data[[x_met_min]], xend=.data[[x_met_max]],
+    #       y= .data[[y_met]], yend=.data[[y_met]]
+    #       )
+    # ) +
+    # geom_segment(
+    #   aes(x = .data[[x_met]], xend=.data[[x_met]],
+    #       y= .data[[y_met_min]], yend=.data[[y_met_max]]
+    #       )
+    # ) +
+    scale_linewidth_continuous(range = c(0.5, 1.8), guide = "none") +
+    labs(
+      subtitle = subtitle_text,
+      x = x_label,
+      y = y_label,
+      colour = "Trajectory cluster",
+      fill = "Trajectory cluster"
+    ) +
+    theme_bw(base_size=17,base_family="Helvetica")
+}
+
+
+## Plotting trajectory 1
+p7 <- plot_grouped_trajectory_panel2(
+  test1,
+  "TME_PC1_primary", "TME_PC2_primary", "TME_PC1_met", "TME_PC2_met",
+  "primary_x_min","primary_x_max","primary_y_min","primary_y_max",
+  "met_x_min","met_x_max", "met_y_min","met_y_max",
+  "Whole-TME PC1",
+  "Whole-TME PC2",
+  "PC1/PC2 view of trajectory 1"
+) +
+  facet_wrap(~trajectory_cluster) +
+  theme(legend.position="none")
+
+p7_2 <- plot_grouped_trajectory_panel2(
+  test1,
+  "TME_PC3_primary", "TME_PC5_primary", "TME_PC3_met", "TME_PC5_met",
+  "primary_x_min","primary_x_max","primary_y_min","primary_y_max",
+  "met_x_min","met_x_max", "met_y_min","met_y_max",
+  "Whole-TME PC1",
+  "Whole-TME PC2",
+  "PC1/PC2 view of trajectory 1"
+) +
+  facet_wrap(~trajectory_cluster) +
+  theme(legend.position="none")
+
+## Plotting trajectory 2
+p8 <- plot_grouped_trajectory_panel2(
+  test2,
+  "TME_PC3_primary", "TME_PC5_primary", "TME_PC3_met", "TME_PC5_met",
+  "primary_x_min","primary_x_max","primary_y_min","primary_y_max",
+  "met_x_min","met_x_max", "met_y_min","met_y_max",
+  "Whole-TME PC3",
+  "Whole-TME PC5",
+  "PC3/PC5 view of trajectory 2"
+) +
+  facet_wrap(~trajectory_cluster) +
+  theme(legend.position="none")
+ 
+## Plotting trajectory 3
+p9 <- plot_grouped_trajectory_panel2(
+  test3,
+  "TME_PC2_primary", "TME_PC4_primary", "TME_PC2_met", "TME_PC4_met",
+  "primary_x_min","primary_x_max","primary_y_min","primary_y_max",
+  "met_x_min","met_x_max", "met_y_min","met_y_max",
+  "Whole-TME PC2",
+  "Whole-TME PC4",
+  "PC2/PC4 view of trajectory 3"
+) +
+  facet_wrap(~trajectory_cluster) +
+  theme(legend.position="none")
+
+## Plotting trajectory 4
+p10 <- plot_grouped_trajectory_panel2(
+  test4,
+  "TME_PC1_primary", "TME_PC4_primary", "TME_PC1_met", "TME_PC4_met",
+  "primary_x_min","primary_x_max","primary_y_min","primary_y_max",
+  "met_x_min","met_x_max", "met_y_min","met_y_max",
+  "Whole-TME PC1",
+  "Whole-TME PC4",
+  "PC1/PC4 view of trajectory 4"
+) +
+  facet_wrap(~trajectory_cluster) +
+  theme(legend.position="none")
+
+```
+
+## MPs and immune cell frequencies
+
+```{r}
+
+### Overall 
+umap_meta <- readRDS("../Data/sk_ser_overall_umap_meta_260614.rds")
+mp <- readr::read_tsv("../Data/k-7_metaprogram_scores.tsv.gz")
+
+mp_wide <- mp %>%
+  pivot_wider(names_from=metaprogram,values_from=mp_score)
+
+umap_meta <- left_join(umap_meta,mp_wide,by=c("unique_id","barcodes"))
+
+## Isolate immune clusters from overall dataset
+immune_clusters <- c(29,39,31,41,23,19,25,28,35,36,7) 
+imm_cells_remove <- c(
+  "alpha-beta T cell",
+  "antibody secreting cell",
+  "B cell",
+  "B cell, CD19-positive",
+  "CD4-positive, alpha-beta T cell",
+  "CD8-positive, alpha-beta memory T cell",
+  "CD8-positive, alpha-beta memory T cell, CD45RO-positive",
+  "CD8-positive, alpha-beta T cell",
+  "dendritic cell",
+  "eosinophil",
+  "erythrocyte",
+  "granulocyte",
+  "lymphocyte of B lineage",
+  "mast cell",
+  "mature alpha-beta T cell",
+  "mature B cell",
+  "mature T cell",
+  "megakaryocyte",
+  "memory B cell",
+  "memory T cell",
+  "monocyte",
+  "mononuclear phagocyte",
+  "myeloid leukocyte",
+  "naive B cell",
+  "natural killer cell",
+  "plasma cell",
+  "plasmacytoid dendritic cell",
+  "regulatory T cell",
+  "T cell",
+  "macrophage",
+  "neutrophil"
+                      )
+
+umap_meta <- umap_meta %>%
+  mutate(overall_annotations=annotation_tier0) %>%
+  mutate(overall_annotations=ifelse(RNA_snn_leiden_res_1_0 %in% immune_clusters,"Immune",overall_annotations)) %>% 
+  mutate(overall_annotations=ifelse(overall_annotations %in% imm_cells_remove,NA,overall_annotations))
+
+table(umap_meta$overall_annotations)
+
+## Combine dataset
+umap_meta <- left_join(umap_meta,meta_imm,by=c("unique_id","barcodes","sample_id"))
+
+umap_meta <- umap_meta %>%
+  mutate(overall_annotations=ifelse(!is.na(immune_final_annot),immune_final_annot,overall_annotations))
+
+table(umap_meta$overall_annotations)
+
+umap_meta <- umap_meta %>%
+  filter(!overall_annotations=="Immune")
+
+cell_types_exclude <- table(umap_meta$overall_annotations) %>%
+  data.frame() %>%
+  filter(Freq<100) %>%
+  pull(Var1)
+
+umap_meta <- umap_meta %>%
+  filter(!overall_annotations %in% cell_types_exclude)
+
+cell_freqs_samples <- umap_meta %>%
+  group_by(sample_id) %>%
+  mutate(total_cells=n()) %>%
+  group_by(sample_id,overall_annotations) %>%
+  mutate(cell_counts=n()) %>%
+  ungroup() %>%
+  mutate(cell_freq=cell_counts/total_cells) %>%
+  select(sample_id,overall_annotations,cell_freq) %>%
+  distinct()
+
+mp_summary <- umap_meta %>%
+  group_by(sample_id) %>%
+  summarise(across(c(MP01,MP02,MP03,MP04,MP05,MP06,MP07), \(x) mean(x, na.rm = TRUE)))
+  
+mp_cell_freq <- left_join(mp_summary,cell_freqs_samples,by="sample_id") %>%
+  split(.$overall_annotations) %>%
+  lapply(.,function(x) {
+    res <- x %>%
+      select(-sample_id,-overall_annotations) %>%
+      cor(.) %>%
+      data.frame(.) %>% 
+      select(cell_freq)
+    res[1:7,]
+  }) %>%
+  data.frame()
+
+res <- left_join(mp_summary,cell_freqs_samples,by="sample_id")
+
+rownames(mp_cell_freq) <- paste("MP0",seq(1,7,1),sep="")
+
+p11 <- ggplotify::as.ggplot(
+  pheatmap::pheatmap(mp_cell_freq,scale="none",color=figure2_diverging(100))
+  )
+
+p11_b <- ggplotify::as.ggplot(
+  pheatmap::pheatmap(mp_cell_freq,
+                     scale="none",
+                     legend = FALSE,
+                     color=figure2_diverging(100))
+  )
+
+```
+
+## Compose figure 
+
+```{r}
+
+trajectory_group_tumor_plot2 <- trajectory_group_tumor_plot + theme(legend.position="none") + ggtitle("") + labs(subtitle=NULL)
+
+p5
+p9
+p6
+p10
+p3_legend 
+trajectory_group_tumor_plot2
+p11
+
+```

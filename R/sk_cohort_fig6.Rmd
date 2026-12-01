@@ -1,0 +1,913 @@
+---
+title: "SK cohort - Figure 6"
+author: "Anthony Cillo"
+date: "2026-11-29"
+output: html_document
+---
+
+## Figure 6
+
+In this figure, we will explore the role of chromosome 16 loss in Ewing sarcoma.
+
+## Load packages
+
+```{r}
+
+library(tidyverse)
+library(ggpubr)
+library(qs)
+library(patchwork)
+library(broom)
+library(scales)
+library(here)
+
+```
+
+## Set color palette 
+
+```{r}
+
+source("palette_selection.R")
+
+## Set colors
+cols_use <- unname(figure2_primary_met)
+
+```
+
+## Custom functions 
+
+```{r}
+
+mode_or_na <- function(x) {
+  x <- x[!is.na(x) & x != ""]
+  if (length(x) == 0) {
+    return(NA_character_)
+  }
+  names(sort(table(x), decreasing = TRUE))[1]
+}
+
+auc_rank <- function(score, label) {
+  ok <- is.finite(score) & !is.na(label)
+  score <- score[ok]
+  label <- label[ok]
+
+  if (length(unique(label)) < 2 || length(unique(score)) < 2) {
+    return(NA_real_)
+  }
+
+  pos <- label == 1
+  n_pos <- sum(pos)
+  n_neg <- sum(!pos)
+  ranks <- rank(score, ties.method = "average")
+
+  (sum(ranks[pos]) - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
+}
+
+feature_class_label <- function(feature_name) {
+  case_when(
+    grepl("^imm_", feature_name) ~ "Immune state composition",
+    grepl("^tme_", feature_name) ~ "Whole-TME component",
+    grepl("_fraction$", feature_name) ~ "Whole-TME broad fraction",
+    TRUE ~ "Tumor-intrinsic"
+  )
+}
+
+```
+
+## Load data
+
+```{r}
+
+## For MP04 assessments
+umap_meta <- readRDS("../Data/sk_ser_overall_umap_meta_260614.rds")
+mp <- readr::read_tsv("../Data/k-7_metaprogram_scores.tsv.gz", show_col_types = FALSE)
+ser_immune <- qread("../Data/sk_ser_final_immune_cell_annot_260609.qs")
+pid_traj <- readRDS("../Data/participant_trajectory_membership_261009.rds")
+
+## For chr16 assessments
+dat <- readRDS("../Data/sk_cohort_tumor_data_position_meta_260831.rds")
+dat2 <- readRDS("../Data/sk_cohort_tumor_nlrc5_assc_gene_expr_260831.rds")
+
+```
+
+## Restructure data
+
+```{r}
+
+mp_wide <- mp %>%
+  pivot_wider(names_from = metaprogram, values_from = mp_score)
+
+umap_meta_mp <- umap_meta %>%
+  left_join(mp_wide, by = c("unique_id", "barcodes"))
+
+meta_imm <- ser_immune@meta.data %>%
+  select(barcodes, unique_id, sample_id, participant_id, tumor_type, immune_final_annot)
+
+```
+
+## Build sample level summary 
+
+```{r}
+
+sample_mp04 <- umap_meta_mp %>%
+  filter(tumor_type %in% c("primary", "met")) %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  summarise(
+    n_cells = n(),
+    chr16_loss_mean = mean(chr16_loss_zscore, na.rm=TRUE),
+    chr16_loss_median = median(chr16_loss_zscore, na.rm=TRUE),
+    mp01_mean = mean(MP01, na.rm = TRUE),
+    mp01_median = median(MP01, na.rm = TRUE),
+    mp04_mean = mean(MP04, na.rm = TRUE),
+    mp04_median = median(MP04, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  filter(!is.na(mp04_mean))
+
+sample_summary <- sample_mp04 %>%
+  group_by(tumor_type) %>%
+  summarise(
+    n_samples = n(),
+    n_participants = n_distinct(participant_id),
+    median_cells = median(n_cells),
+    mean_chr16_loss = mean(chr16_loss_mean),
+    median_chr16_loss = median(chr16_loss_median),
+    mean_mp01 = mean(mp01_mean),
+    median_mp01 = median(mp01_median),
+    mean_mp04 = mean(mp04_mean),
+    median_mp04 = median(mp04_mean),
+    .groups = "drop"
+  )
+
+```
+
+## Build participant level paired table
+
+```{r}
+
+participant_group_summary <- sample_mp04 %>%
+  group_by(participant_id, tumor_type) %>%
+  summarise(
+    n_samples = n(),
+    total_cells = sum(n_cells),
+    mp04_mean = mean(mp04_mean),
+    mp04_median = median(mp04_mean),
+    .groups = "drop"
+  )
+
+paired_mp04 <- participant_group_summary %>%
+  select(participant_id, tumor_type, n_samples, total_cells, mp04_mean) %>%
+  pivot_wider(
+    names_from = tumor_type,
+    values_from = c(n_samples, total_cells, mp04_mean),
+    names_sep = "_"
+  ) %>%
+  filter(!is.na(mp04_mean_primary), !is.na(mp04_mean_met)) %>%
+  mutate(
+    mp04_delta = mp04_mean_met - mp04_mean_primary,
+    direction = ifelse(mp04_delta >= 0, "Higher in met", "Higher in primary")
+  ) %>%
+  arrange(mp04_delta)
+
+```
+
+## Evaluate MP04 across primary and met
+
+```{r}
+
+p1 <- sample_mp04 %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("primary","met"))) %>%
+  ggplot(aes(x = tumor_type, y = mp04_mean, colour = tumor_type)) +
+  geom_boxplot(outlier.shape = NA, width = 0.55, alpha = 0.25) +
+  geom_jitter(width = 0.12, size = 2, alpha = 0.8) +
+  scale_colour_manual(values = c(primary = figure2_teal, met = figure2_purple)) +
+  labs(
+    x = NULL,
+    y = "Mean MP04 score"
+  ) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position = "none") +
+  stat_compare_means(method="t.test")
+
+paired_plot_dat <- paired_mp04 %>%
+  select(participant_id, mp04_mean_primary, mp04_mean_met) %>%
+  pivot_longer(
+    cols = c(mp04_mean_primary, mp04_mean_met),
+    names_to = "tumor_type",
+    values_to = "mp04_mean"
+  ) %>%
+  mutate(
+    tumor_type = recode(
+      tumor_type,
+      mp04_mean_primary = "primary",
+      mp04_mean_met = "met"
+    ),
+    tumor_type = factor(tumor_type, levels = c("primary", "met"))
+  )
+
+# p2 <- paired_plot_dat %>%
+#   ggplot(aes(x = tumor_type, y = mp04_mean, group = participant_id)) +
+#   geom_line(alpha = 0.45, colour = "grey40") +
+#   geom_point(aes(colour = tumor_type), size = 2.5) +
+#   scale_colour_manual(values = c(primary = figure2_teal, met = figure2_purple)) +
+#   labs(
+#     title = "Participant-level paired MP04",
+#     x = NULL,
+#     y = "Participant-averaged MP04 score"
+#   ) +
+#   theme_bw(base_size=17,base_family="Helvetica") +
+#   theme(legend.position = "none") 
+
+p2_l <- left_join(sample_mp04,pid_traj,by="participant_id") %>%
+  filter(!is.na(trajectory_cluster)) %>%
+  filter(tumor_type=="met") %>%
+  ggplot(.,aes(x=mp01_mean,y=mp04_mean,color=trajectory_cluster)) +
+  geom_point() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  xlab("MP01: EWS Fusion mean score") +
+  ylab("MP04: Inflamed mean score") +
+  theme(legend.position="right")
+
+p2 <- left_join(sample_mp04,pid_traj,by="participant_id") %>%
+  filter(!is.na(trajectory_cluster)) %>%
+  filter(tumor_type=="met") %>%
+  ggplot(.,aes(x=mp01_mean,y=mp04_mean,color=trajectory_cluster)) +
+  geom_point() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  xlab("MP01: EWS Fusion mean score") +
+  ylab("MP04: Inflamed mean score") +
+  theme(legend.position="none")
+
+# left_join(sample_mp04,pid_traj,by="participant_id") %>%
+#   mutate(chr16_loss_scale=scale(chr16_loss_mean)[,1]) %>%
+#   filter(!is.na(trajectory_cluster)) %>%
+#   # filter(tumor_type=="met") %>%
+#   ggplot(.,aes(x=chr16_loss_scale,y=mp04_mean,color=trajectory_cluster)) +
+#   geom_point() +
+#   theme_bw(base_size=17,base_family="Helvetica") +
+#   xlab("MP01: EWS Fusion mean score") +
+#   ylab("MP04: Inflamed mean score")
+
+```
+
+## Plot features associated with MP04 
+
+```{r}
+
+## Manipulate data
+sample_meta_lookup <- umap_meta %>%
+  select(sample_id, participant_id, tumor_type, treatment_type, disease_timing, unique_id, barcodes) %>%
+  distinct()
+
+mp_wide <- mp %>%
+  pivot_wider(names_from = metaprogram, values_from = mp_score)
+
+umap_meta_mp <- umap_meta %>%
+  left_join(mp_wide, by = c("unique_id", "barcodes"))
+
+meta_imm <- ser_immune@meta.data %>%
+  select(barcodes, unique_id, sample_id, participant_id, tumor_type, immune_final_annot) %>%
+  left_join(
+    sample_meta_lookup %>%
+      select(sample_id, participant_id, tumor_type) %>%
+      distinct(),
+    by = c("sample_id", "participant_id", "tumor_type")
+  )
+
+## Build met feature table
+met_tumor_sample <- umap_meta_mp %>%
+  filter(tumor_type == "met") %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  summarise(
+    n_cells = n(),
+    across(
+      c(
+        MP01, MP02, MP03, MP04, MP05, MP06, MP07,
+        cnv_zscore, chr1_gain_zscore, chr8_gain_zscore,
+        chr12_gain_zscore, chr16_loss_zscore,
+        EF.activated, EF.repressed, EMT.ECM,
+        STAG2.loss, chemo.resistance, ews.multiome
+      ),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    percent_cellularity = mean(suppressWarnings(as.numeric(percent_cellularity)), na.rm = TRUE),
+    disease_timing = mode_or_na(disease_timing),
+    treatment_type = mode_or_na(treatment_type),
+    tissue_location = mode_or_na(tissue_location),
+    metastases_present_at_diagnosis = mode_or_na(metastases_present_at_diagnosis),
+    tumor_class = mode_or_na(tumor_class),
+    expression_class = mode_or_na(expression_class),
+    annotation_tier0 = mode_or_na(annotation_tier0),
+    .groups = "drop"
+  )
+
+## Build met immune composition features
+immune_sample_freq <- meta_imm %>%
+  filter(
+    tumor_type == "met",
+    !is.na(immune_final_annot)
+  ) %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  mutate(total_immune_cells = n()) %>%
+  group_by(sample_id, participant_id, tumor_type, immune_final_annot) %>%
+  summarise(
+    immune_cell_count = n(),
+    total_immune_cells = dplyr::first(total_immune_cells),
+    immune_cell_freq = immune_cell_count / total_immune_cells,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    immune_feature = paste0(
+      "imm_",
+      gsub("_+", "_", gsub("[^A-Za-z0-9]+", "_", immune_final_annot))
+    )
+  )
+
+immune_feature_support <- immune_sample_freq %>%
+  group_by(immune_feature, immune_final_annot) %>%
+  summarise(
+    n_samples = n(),
+    n_participants = n_distinct(participant_id),
+    mean_freq = mean(immune_cell_freq),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(n_samples), desc(n_participants))
+
+immune_features_keep <- immune_feature_support %>%
+  filter(n_samples >= 10) %>%
+  pull(immune_feature)
+
+met_immune_sample <- immune_sample_freq %>%
+  filter(immune_feature %in% immune_features_keep) %>%
+  select(sample_id, participant_id, immune_feature, immune_cell_freq) %>%
+  pivot_wider(names_from = immune_feature, values_from = immune_cell_freq)
+
+tme_cell_annotations <- umap_meta_mp %>%
+  mutate(tme_annotation = annotation_tier0) %>%
+  left_join(
+    meta_imm %>%
+      select(sample_id, participant_id, tumor_type, barcodes, unique_id, immune_final_annot),
+    by = c("sample_id", "participant_id", "tumor_type", "barcodes", "unique_id")
+  ) %>%
+  mutate(tme_annotation = ifelse(!is.na(immune_final_annot), immune_final_annot, tme_annotation)) %>%
+  filter(tumor_type == "met", !is.na(tme_annotation))
+
+tme_feature_support <- tme_cell_annotations %>%
+  distinct(sample_id, participant_id, tme_annotation) %>%
+  count(tme_annotation, name = "n_samples", sort = TRUE)
+
+tme_features_keep <- tme_feature_support %>%
+  filter(n_samples >= 10) %>%
+  pull(tme_annotation)
+
+met_tme_sample <- tme_cell_annotations %>%
+  filter(tme_annotation %in% tme_features_keep) %>%
+  group_by(sample_id, participant_id) %>%
+  mutate(total_tme_cells = n()) %>%
+  group_by(sample_id, participant_id, tme_annotation) %>%
+  summarise(
+    tme_cell_count = n(),
+    total_tme_cells = dplyr::first(total_tme_cells),
+    tme_cell_freq = tme_cell_count / total_tme_cells,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    tme_feature = paste0(
+      "tme_",
+      gsub("_+", "_", gsub("[^A-Za-z0-9]+", "_", tme_annotation))
+    )
+  ) %>%
+  select(sample_id, participant_id, tme_feature, tme_cell_freq) %>%
+  pivot_wider(names_from = tme_feature, values_from = tme_cell_freq)
+
+met_broad_tme_sample <- tme_cell_annotations %>%
+  mutate(
+    broad_lineage = case_when(
+      !is.na(immune_final_annot) & grepl("macrophage|monocyte", immune_final_annot, ignore.case = TRUE) ~ "macrophage_monocyte",
+      !is.na(immune_final_annot) & grepl("DC|pDC", immune_final_annot, ignore.case = TRUE) ~ "dendritic",
+      !is.na(immune_final_annot) & grepl("NK", immune_final_annot, ignore.case = TRUE) ~ "nk",
+      !is.na(immune_final_annot) & grepl("T cells|Tconv|Treg", immune_final_annot, ignore.case = TRUE) ~ "t_cell",
+      !is.na(immune_final_annot) & grepl("B cells|Plasma|Plasmablast", immune_final_annot, ignore.case = TRUE) ~ "b_plasma",
+      !is.na(immune_final_annot) & grepl("Granulocyte", immune_final_annot, ignore.case = TRUE) ~ "granulocyte",
+      !is.na(immune_final_annot) & grepl("Mast", immune_final_annot, ignore.case = TRUE) ~ "mast",
+      !is.na(immune_final_annot) & grepl("Megakaryocyte", immune_final_annot, ignore.case = TRUE) ~ "megakaryocyte",
+      !is.na(immune_final_annot) ~ "other_immune",
+      TRUE ~ "non_immune"
+    )
+  ) %>%
+  group_by(sample_id, participant_id) %>%
+  summarise(
+    immune_cell_fraction = mean(!is.na(immune_final_annot)),
+    macrophage_monocyte_fraction = mean(broad_lineage == "macrophage_monocyte"),
+    dendritic_fraction = mean(broad_lineage == "dendritic"),
+    nk_fraction = mean(broad_lineage == "nk"),
+    t_cell_fraction = mean(broad_lineage == "t_cell"),
+    b_plasma_fraction = mean(broad_lineage == "b_plasma"),
+    granulocyte_fraction = mean(broad_lineage == "granulocyte"),
+    mast_fraction = mean(broad_lineage == "mast"),
+    megakaryocyte_fraction = mean(broad_lineage == "megakaryocyte"),
+    other_immune_fraction = mean(broad_lineage == "other_immune"),
+    .groups = "drop"
+  )
+
+## Assemble met inference table 
+met_inference <- met_tumor_sample %>%
+  left_join(met_immune_sample, by = c("sample_id", "participant_id")) %>%
+  left_join(met_tme_sample, by = c("sample_id", "participant_id")) %>%
+  left_join(met_broad_tme_sample, by = c("sample_id", "participant_id")) %>%
+  mutate(
+    high_met_mp04 = MP04 >= quantile(MP04, 0.75, na.rm = TRUE),
+    mp04_state = ifelse(high_met_mp04, "High metastatic MP04", "Low metastatic MP04")
+  )
+
+mp04_threshold <- quantile(met_inference$MP04, 0.75, na.rm = TRUE)
+
+tibble(
+  n_met_samples = nrow(met_inference),
+  n_met_participants = n_distinct(met_inference$participant_id),
+  mp04_high_threshold = mp04_threshold,
+  n_high_met_mp04 = sum(met_inference$high_met_mp04),
+  n_low_met_mp04 = sum(!met_inference$high_met_mp04)
+)
+
+## Summary MP04 metastatic target state
+target_state_summary <- met_inference %>%
+  group_by(mp04_state) %>%
+  summarise(
+    n_samples = n(),
+    n_participants = n_distinct(participant_id),
+    mean_MP04 = mean(MP04, na.rm = TRUE),
+    median_MP04 = median(MP04, na.rm = TRUE),
+    mean_n_cells = mean(n_cells, na.rm = TRUE),
+    mean_immune_cell_fraction = mean(immune_cell_fraction, na.rm = TRUE),
+    mean_t_cell_fraction = mean(t_cell_fraction, na.rm = TRUE),
+    mean_dendritic_fraction = mean(dendritic_fraction, na.rm = TRUE),
+    mean_macrophage_monocyte_fraction = mean(macrophage_monocyte_fraction, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+## Screen features associated with MP04 status
+candidate_features <- c(
+  "MP01", "MP02", "MP03", "MP05", "MP06", "MP07",
+  "cnv_zscore", "chr1_gain_zscore", "chr8_gain_zscore",
+  "chr12_gain_zscore", "chr16_loss_zscore",
+  "EF.activated", "EF.repressed", "EMT.ECM",
+  "STAG2.loss", "chemo.resistance", "ews.multiome",
+  "percent_cellularity",
+  grep("^imm_", names(met_inference), value = TRUE),
+  grep("^tme_", names(met_inference), value = TRUE),
+  grep("_fraction$", names(met_inference), value = TRUE)
+) %>%
+  unique()
+
+feature_screen <- lapply(candidate_features, function(feature_name) {
+  feature_values <- met_inference[[feature_name]]
+  valid <- is.finite(feature_values)
+
+  if (sum(valid) < 6 || dplyr::n_distinct(feature_values[valid]) < 2) {
+    return(
+      tibble(
+        feature = feature_name,
+        feature_class = feature_class_label(feature_name),
+        n_non_missing = sum(valid),
+        mean_high = NA_real_,
+        mean_low = NA_real_,
+        mean_difference = NA_real_,
+        correlation_with_mp04 = NA_real_,
+        correlation_p_value = NA_real_,
+        raw_auc = NA_real_,
+        oriented_auc = NA_real_,
+        wilcox_p_value = NA_real_
+      )
+    )
+  }
+
+  cor_res <- tryCatch(
+    cor.test(feature_values, met_inference$MP04),
+    error = function(e) NULL
+  )
+
+  raw_auc <- auc_rank(feature_values, as.integer(met_inference$high_met_mp04))
+
+  tibble(
+    feature = feature_name,
+    feature_class = feature_class_label(feature_name),
+    n_non_missing = sum(valid),
+    mean_high = mean(feature_values[met_inference$high_met_mp04], na.rm = TRUE),
+    mean_low = mean(feature_values[!met_inference$high_met_mp04], na.rm = TRUE),
+    mean_difference = mean_high - mean_low,
+    correlation_with_mp04 = ifelse(is.null(cor_res), NA_real_, unname(cor_res$estimate)),
+    correlation_p_value = ifelse(is.null(cor_res), NA_real_, cor_res$p.value),
+    raw_auc = raw_auc,
+    oriented_auc = ifelse(is.na(raw_auc), NA_real_, max(raw_auc, 1 - raw_auc)),
+    wilcox_p_value = tryCatch(
+      wilcox.test(feature_values ~ met_inference$high_met_mp04, exact = FALSE)$p.value,
+      error = function(e) NA_real_
+    )
+  )
+}) %>%
+  bind_rows() %>%
+  arrange(wilcox_p_value, desc(abs(mean_difference)))
+
+## Rank candidate features
+ranked_shift_requirements <- feature_screen %>%
+  filter(!is.na(mean_difference), !is.na(correlation_with_mp04)) %>%
+  mutate(
+    target_direction = case_when(
+      mean_difference > 0 & correlation_with_mp04 > 0 ~ "Increase in low-MP04 metastases",
+      mean_difference < 0 & correlation_with_mp04 < 0 ~ "Decrease in low-MP04 metastases",
+      TRUE ~ "Mixed or weak direction"
+    ),
+    alignment_score = abs(mean_difference * correlation_with_mp04)
+  ) %>%
+  arrange(desc(alignment_score), wilcox_p_value)
+
+## Tumor features for MP04 state
+top_tumor_context <- ranked_shift_requirements %>%
+  filter(feature_class == "Tumor-intrinsic") %>%
+  slice_head(n = 12) %>%
+  mutate(feature = forcats::fct_reorder(feature, mean_difference))
+
+p3 <- top_tumor_context %>%
+  ggplot(aes(x = feature, y = mean_difference)) +
+  geom_col() +
+  labs(
+    x = NULL,
+    y = "Mean difference: high MP04 minus low MP04"
+  ) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text.x=element_text(angle=45,hjust=T))
+
+```
+
+## Evaluate chromosome 16 loss 
+
+```{r}
+
+# chr16_cutoff <- dat %>%
+#   select(chr16_loss_zscore,all_of(grep("chr16",colnames(dat))),participant_id,tumor_type) %>%
+#   filter(!is.na(chr16_loss_zscore)) %>%
+#   gather(tumor_region,values,-participant_id,-tumor_type) %>%
+#   group_by(participant_id,tumor_type,tumor_region) %>%
+#   summarize(region_mean=mean(values)) %>%
+#   distinct() %>%
+#   pivot_wider(names_from=tumor_region,values_from = region_mean) %>%
+#   ungroup() %>%
+#   mutate(chr16_loss_zscore=scale(chr16_loss_zscore)[,1])
+# 
+# plot(density(chr16_cutoff$chr16_loss_zscore))
+# abline(v=0)
+
+test_dat <- dat %>%
+  select(chr16_loss_zscore,all_of(grep("chr16",colnames(dat))),participant_id,tumor_type) %>%
+  filter(!is.na(chr16_loss_zscore)) %>%
+  gather(tumor_region,values,-participant_id,-tumor_type) %>%
+  group_by(participant_id,tumor_type,tumor_region) %>%
+  summarize(region_mean=mean(values)) %>%
+  distinct() %>%
+  pivot_wider(names_from=tumor_region,values_from = region_mean) %>%
+  ungroup() %>%
+  mutate(chr16_loss_zscore=scale(chr16_loss_zscore)[,1]) %>%
+  mutate(chr16_loss_cat=ifelse(chr16_loss_zscore>0,"Chr16 loss","No Chr16 loss")) %>%
+  select(-chr16_loss_zscore) %>%
+  gather(regions,values,-chr16_loss_cat,-participant_id,-tumor_type)
+
+p4 <- test_dat %>%
+  mutate(arm=ifelse(grepl("p",regions),"P","Q")) %>%
+  filter(arm=="P") %>%
+  mutate(chr16_loss_cat=as.factor(chr16_loss_cat)) %>% 
+  mutate(chr16_loss_cat=factor(chr16_loss_cat,
+                               levels=c("No Chr16 loss","Chr16 loss"))) %>% 
+  ggplot(.,aes(x=chr16_loss_cat,y=values,fill=chr16_loss_cat)) +
+  geom_boxplot(outlier.shape=NA) +
+  geom_jitter(width=0.1) +
+  scale_fill_manual(values=cols_use) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position = "none") +
+  xlab("") +
+  ylab("Chr16 positional gene set score") +
+  stat_compare_means(method="t.test") +
+  ggtitle("Chr16 P Arm")
+
+p5 <- test_dat %>%
+  mutate(arm=ifelse(grepl("p",regions),"P","Q")) %>%
+  filter(arm=="Q") %>%
+  mutate(chr16_loss_cat=as.factor(chr16_loss_cat)) %>% 
+  mutate(chr16_loss_cat=factor(chr16_loss_cat,
+                               levels=c("No Chr16 loss","Chr16 loss"))) %>% 
+  ggplot(.,aes(x=chr16_loss_cat,y=values,fill=chr16_loss_cat)) +
+  geom_boxplot(outlier.shape=NA) +
+  geom_jitter(width=0.1) +
+  scale_fill_manual(values=cols_use) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position="none") +
+  xlab("") +
+  ylab("Chr16 positional gene set score") +
+  stat_compare_means(method="t.test") +
+  ggtitle("Chr16 Q Arm")
+  
+```
+
+## Look at specific genes
+
+```{r}
+
+## Add specific gene expression 
+dat2_t <- dat2 %>% 
+  as.matrix() %>%
+  t() %>%
+  data.frame()
+
+expr_dat <- cbind(dat,dat2_t)
+
+## Interrogate NLRC5 expression in patients with high chr16_loss
+pts_selected <- test_dat %>%
+  select(participant_id,tumor_type,chr16_loss_cat) %>%
+  distinct()
+
+p6 <- expr_dat %>%
+  select(participant_id,tumor_type,NLRC5) %>%
+  group_by(participant_id,tumor_type) %>%
+  summarize(mean_expr=mean(NLRC5)) %>%
+  left_join(.,pts_selected,by=c("participant_id","tumor_type")) %>%
+  mutate(chr16_loss_cat=as.factor(chr16_loss_cat)) %>% 
+  mutate(chr16_loss_cat=factor(chr16_loss_cat,
+                               levels=c("No Chr16 loss","Chr16 loss"))) %>% 
+  ggplot(.,aes(x=chr16_loss_cat,y=mean_expr,fill=chr16_loss_cat)) +
+  geom_boxplot() +
+  geom_jitter(width=0.1) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position="none") +
+  scale_fill_manual(values=cols_use) +
+  ylab("Mean NLRC5 expression in tumor cells") +
+  xlab("") +
+  stat_compare_means(method="t.test")
+  
+## Other parts of the pathway 
+mean_expr_vals <- expr_dat %>%
+  select(participant_id,tumor_type,all_of(colnames(dat2_t))) %>%
+  gather(gene,values,-participant_id,-tumor_type) %>%
+  group_by(participant_id,tumor_type,gene) %>%
+  summarize(mean_expr=mean(values))
+
+p7 <- mean_expr_vals %>%
+  left_join(.,pts_selected,by=c("participant_id","tumor_type")) %>%
+  filter(gene %in% c("B2M","TAP1","TAP2","TAPBP","PSMB8","PSMB9","PSMB10")) %>%
+  mutate(chr16_loss_cat=as.factor(chr16_loss_cat)) %>% 
+  mutate(chr16_loss_cat=factor(chr16_loss_cat,
+                               levels=c("No Chr16 loss","Chr16 loss"))) %>% 
+  ggplot(.,aes(x=chr16_loss_cat,y=mean_expr,fill=chr16_loss_cat)) +
+  geom_boxplot() +
+  geom_jitter(width=0.1) +
+  scale_fill_manual(values=cols_use) +
+  theme(legend.position="none") +
+  facet_wrap(~gene,scale="free") +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position="none") +
+  stat_compare_means(method="t.test") +
+  xlab("") +
+  ylab("Mean gene expression in tumor cells")
+
+```
+
+## Add immune fraction
+
+```{r}
+
+sample_meta_lookup <- umap_meta %>%
+  select(sample_id, participant_id, tumor_type, treatment_type, disease_timing, unique_id, barcodes) %>%
+  distinct()
+
+meta_imm_with_sample <- meta_imm %>%
+  left_join(
+    sample_meta_lookup %>%
+      select(sample_id, participant_id, tumor_type) %>%
+      distinct(),
+    by = c("sample_id", "participant_id", "tumor_type")
+  )
+
+met_tumor_sample <- umap_meta_mp %>%
+  filter(tumor_type == "met") %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  summarise(
+    n_cells = n(),
+    across(
+      c(
+        MP01, MP02, MP03, MP04, MP05, MP06, MP07,
+        cnv_zscore, chr1_gain_zscore, chr8_gain_zscore,
+        chr12_gain_zscore, chr16_loss_zscore,
+        EF.activated, EF.repressed, EMT.ECM,
+        STAG2.loss, chemo.resistance, ews.multiome
+      ),
+      ~ mean(.x, na.rm = TRUE)
+    ),
+    percent_cellularity = mean(suppressWarnings(as.numeric(percent_cellularity)), na.rm = TRUE),
+    disease_timing = mode_or_na(disease_timing),
+    treatment_type = mode_or_na(treatment_type),
+    tissue_location = mode_or_na(tissue_location),
+    metastases_present_at_diagnosis = mode_or_na(metastases_present_at_diagnosis),
+    tumor_class = mode_or_na(tumor_class),
+    expression_class = mode_or_na(expression_class),
+    annotation_tier0 = mode_or_na(annotation_tier0),
+    .groups = "drop"
+  )
+
+immune_sample_freq <- meta_imm_with_sample %>%
+  filter(tumor_type == "met", !is.na(immune_final_annot)) %>%
+  group_by(sample_id, participant_id, tumor_type) %>%
+  mutate(total_immune_cells = n()) %>%
+  group_by(sample_id, participant_id, tumor_type, immune_final_annot) %>%
+  summarise(
+    immune_cell_count = n(),
+    total_immune_cells = dplyr::first(total_immune_cells),
+    immune_cell_freq = immune_cell_count / total_immune_cells,
+    .groups = "drop"
+  ) %>%
+  mutate(immune_feature = paste0("imm_", gsub("_+", "_", gsub("[^A-Za-z0-9]+", "_", immune_final_annot))))
+
+immune_feature_support <- immune_sample_freq %>%
+  group_by(immune_feature, immune_final_annot) %>%
+  summarise(n_samples = n(), n_participants = n_distinct(participant_id), mean_freq = mean(immune_cell_freq), .groups = "drop")
+
+immune_features_keep <- immune_feature_support %>%
+  filter(n_samples >= 10) %>%
+  pull(immune_feature)
+
+met_immune_sample <- immune_sample_freq %>%
+  filter(immune_feature %in% immune_features_keep) %>%
+  select(sample_id, participant_id, immune_feature, immune_cell_freq) %>%
+  pivot_wider(names_from = immune_feature, values_from = immune_cell_freq)
+
+tme_cell_annotations <- umap_meta_mp %>%
+  mutate(tme_annotation = annotation_tier0) %>%
+  left_join(
+    meta_imm %>%
+      select(sample_id, participant_id, tumor_type, barcodes, unique_id, immune_final_annot),
+    by = c("sample_id", "participant_id", "tumor_type", "barcodes", "unique_id")
+  ) %>%
+  mutate(tme_annotation = ifelse(!is.na(immune_final_annot), immune_final_annot, tme_annotation)) %>%
+  filter(tumor_type == "met", !is.na(tme_annotation))
+
+tme_features_keep <- tme_cell_annotations %>%
+  distinct(sample_id, participant_id, tme_annotation) %>%
+  count(tme_annotation, name = "n_samples", sort = TRUE) %>%
+  filter(n_samples >= 10) %>%
+  pull(tme_annotation)
+
+met_tme_sample <- tme_cell_annotations %>%
+  filter(tme_annotation %in% tme_features_keep) %>%
+  group_by(sample_id, participant_id) %>%
+  mutate(total_tme_cells = n()) %>%
+  group_by(sample_id, participant_id, tme_annotation) %>%
+  summarise(tme_cell_freq = n() / dplyr::first(total_tme_cells), .groups = "drop") %>%
+  mutate(tme_feature = paste0("tme_", gsub("_+", "_", gsub("[^A-Za-z0-9]+", "_", tme_annotation)))) %>%
+  select(sample_id, participant_id, tme_feature, tme_cell_freq) %>%
+  pivot_wider(names_from = tme_feature, values_from = tme_cell_freq)
+
+met_broad_tme_sample <- tme_cell_annotations %>%
+  mutate(
+    broad_lineage = case_when(
+      !is.na(immune_final_annot) & grepl("macrophage|monocyte", immune_final_annot, ignore.case = TRUE) ~ "macrophage_monocyte",
+      !is.na(immune_final_annot) & grepl("DC|pDC", immune_final_annot, ignore.case = TRUE) ~ "dendritic",
+      !is.na(immune_final_annot) & grepl("NK", immune_final_annot, ignore.case = TRUE) ~ "nk",
+      !is.na(immune_final_annot) & grepl("T cells|Tconv|Treg", immune_final_annot, ignore.case = TRUE) ~ "t_cell",
+      !is.na(immune_final_annot) & grepl("B cells|Plasma|Plasmablast", immune_final_annot, ignore.case = TRUE) ~ "b_plasma",
+      !is.na(immune_final_annot) & grepl("Granulocyte", immune_final_annot, ignore.case = TRUE) ~ "granulocyte",
+      !is.na(immune_final_annot) & grepl("Mast", immune_final_annot, ignore.case = TRUE) ~ "mast",
+      !is.na(immune_final_annot) & grepl("Megakaryocyte", immune_final_annot, ignore.case = TRUE) ~ "megakaryocyte",
+      !is.na(immune_final_annot) ~ "other_immune",
+      TRUE ~ "non_immune"
+    )
+  ) %>%
+  group_by(sample_id, participant_id) %>%
+  summarise(
+    immune_cell_fraction = mean(!is.na(immune_final_annot)),
+    macrophage_monocyte_fraction = mean(broad_lineage == "macrophage_monocyte"),
+    dendritic_fraction = mean(broad_lineage == "dendritic"),
+    nk_fraction = mean(broad_lineage == "nk"),
+    t_cell_fraction = mean(broad_lineage == "t_cell"),
+    b_plasma_fraction = mean(broad_lineage == "b_plasma"),
+    granulocyte_fraction = mean(broad_lineage == "granulocyte"),
+    mast_fraction = mean(broad_lineage == "mast"),
+    megakaryocyte_fraction = mean(broad_lineage == "megakaryocyte"),
+    other_immune_fraction = mean(broad_lineage == "other_immune"),
+    .groups = "drop"
+  )
+
+met_inference <- met_tumor_sample %>%
+  left_join(met_immune_sample, by = c("sample_id", "participant_id")) %>%
+  left_join(met_tme_sample, by = c("sample_id", "participant_id")) %>%
+  left_join(met_broad_tme_sample, by = c("sample_id", "participant_id")) %>%
+  left_join(pid_traj, by = "participant_id") %>%
+  mutate(
+    high_met_mp04 = MP04 >= quantile(MP04, 0.75, na.rm = TRUE),
+    mp04_state = ifelse(high_met_mp04, "High metastatic MP04", "Low metastatic MP04")
+  )
+
+p_immune_met_state <- met_inference %>%
+  mutate(chr16_loss_scale=scale(chr16_loss_zscore)[,1]) %>%
+  filter(!is.na(chr16_loss_scale)) %>%
+  mutate(mp04_state=ifelse(chr16_loss_scale>0,"Chr16 Loss","No Chr16 loss")) %>% 
+  select(sample_id, mp04_state, immune_cell_fraction, t_cell_fraction, dendritic_fraction, macrophage_monocyte_fraction) %>%
+  pivot_longer(cols = c(immune_cell_fraction, t_cell_fraction, dendritic_fraction, macrophage_monocyte_fraction), names_to = "feature", values_to = "fraction") %>%
+  ggplot(aes(x = mp04_state, y = fraction, fill = mp04_state)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.75) +
+  geom_jitter(width = 0.12, size = 1.5, alpha = 0.65) +
+  facet_wrap(~ feature, scales = "free_y") +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(title = "Immune-context features of high-MP04 metastases", x = NULL, y = "Cell fraction") +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 25, hjust = 1)) +
+  stat_compare_means(method="t.test")
+
+p8 <- met_inference %>%
+  mutate(chr16_loss_scale=scale(chr16_loss_zscore)[,1]) %>%
+  filter(!is.na(chr16_loss_scale)) %>%
+  mutate(mp04_state=ifelse(chr16_loss_scale>0,"Chr16 loss","No Chr16 loss")) %>% 
+  mutate(mp04_state=as.factor(mp04_state)) %>%
+  mutate(mp04_state=factor(mp04_state,levels=c("No Chr16 loss","Chr16 loss"))) %>% 
+  select(sample_id, mp04_state, immune_cell_fraction, t_cell_fraction, dendritic_fraction, macrophage_monocyte_fraction) %>%
+  pivot_longer(cols = c(immune_cell_fraction, t_cell_fraction, dendritic_fraction, macrophage_monocyte_fraction), names_to = "feature", values_to = "fraction") %>%
+  filter(feature=="immune_cell_fraction") %>%
+  ggplot(aes(x = mp04_state, y = fraction, fill = mp04_state)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.75) +
+  geom_jitter(width = 0.12, size = 1.5, alpha = 0.65) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  scale_fill_manual(values=cols_use) +
+  labs(x = NULL, y = "Immune cell fraction (percent of all cells in the TME)") +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 25, hjust = 1)) +
+  stat_compare_means(method="t.test") +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position="none")
+
+p9 <- met_inference %>%
+  mutate(chr16_loss_scale=scale(chr16_loss_zscore)[,1]) %>%
+  filter(!is.na(chr16_loss_scale)) %>%
+  mutate(mp04_state=ifelse(chr16_loss_scale>0,"Chr16 loss","No Chr16 loss")) %>% 
+  mutate(mp04_state=as.factor(mp04_state)) %>%
+  mutate(mp04_state=factor(mp04_state,levels=c("No Chr16 loss","Chr16 loss"))) %>%
+  select(sample_id, mp04_state, immune_cell_fraction, t_cell_fraction, dendritic_fraction, macrophage_monocyte_fraction) %>%
+  pivot_longer(cols = c(immune_cell_fraction, t_cell_fraction, dendritic_fraction, macrophage_monocyte_fraction), names_to = "feature", values_to = "fraction") %>%
+  filter(feature=="dendritic_fraction") %>%
+  ggplot(aes(x = mp04_state, y = fraction, fill = mp04_state)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.75) +
+  geom_jitter(width = 0.12, size = 1.5, alpha = 0.65) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  scale_fill_manual(values=cols_use) +
+  labs(x = NULL, y = "Dendritic cell fraction (percent of all cells in the TME)") +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 25, hjust = 1)) +
+  stat_compare_means(method="t.test") +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(legend.position="none")
+
+p10_l <- met_inference %>%
+  mutate(chr16_loss_scale=scale(chr16_loss_zscore)[,1]) %>%
+  filter(!is.na(chr16_loss_scale)) %>%
+  mutate(mp04_state=ifelse(chr16_loss_scale>0,"Chr16 loss","No Chr16 loss")) %>% 
+  mutate(mp04_state=as.factor(mp04_state)) %>% 
+  mutate(mp04_state=factor(mp04_state,levels=c("No Chr16 loss","Chr16 loss"))) %>% 
+  select(sample_id, mp04_state, immune_cell_fraction, t_cell_fraction, dendritic_fraction, macrophage_monocyte_fraction) %>%
+  ggplot(aes(x = dendritic_fraction, y = t_cell_fraction,color=mp04_state)) +
+  geom_point() +
+  theme_bw(base_size=17,base_family="Helvetica") +  
+  scale_colour_manual(values=cols_use) +
+  theme(legend.position="right")
+
+p10 <- met_inference %>%
+  mutate(chr16_loss_scale=scale(chr16_loss_zscore)[,1]) %>%
+  filter(!is.na(chr16_loss_scale)) %>%
+  mutate(mp04_state=ifelse(chr16_loss_scale>0,"Chr16 loss","No Chr16 loss")) %>% 
+  mutate(mp04_state=as.factor(mp04_state)) %>%
+  mutate(mp04_state=factor(mp04_state,levels=c("No Chr16 loss","Chr16 loss"))) %>% 
+  select(sample_id, mp04_state, immune_cell_fraction, t_cell_fraction, dendritic_fraction, macrophage_monocyte_fraction) %>%
+  ggplot(aes(x = dendritic_fraction, y = t_cell_fraction,color=mp04_state)) +
+  geom_point() +
+  theme_bw(base_size=17,base_family="Helvetica") +  
+  scale_colour_manual(values=cols_use) +
+  theme(legend.position="none")
+
+set_test <- met_inference %>%
+  mutate(chr16_loss_scale=scale(chr16_loss_zscore)[,1]) %>%
+  filter(!is.na(chr16_loss_scale)) %>%
+  mutate(mp04_state=ifelse(chr16_loss_scale>0,"Chr16 Loss","No Chr16 loss")) 
+
+cor.test(set_test$t_cell_fraction,set_test$dendritic_fraction,method="spearman")
+
+```
+
+## Construct plot 
+
+```{r}
+
+p1
+p2_l
+p3
+p4
+p5
+p6
+p7
+p8 
+p9
+p10_l 
+
+```

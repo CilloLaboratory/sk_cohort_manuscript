@@ -1,0 +1,437 @@
+---
+title: "SK cohort - Figure 4"
+author: "Anthony Cillo"
+date: "2026-11-29"
+output: html_document
+---
+
+## Introduction
+
+This R markdown file contains the code necessary to create Figure 4.
+
+## Load packages 
+
+```{r}
+
+library(Seurat)
+library(tidyverse)
+library(ggalluvial)
+library(qs)
+library(tidyverse)
+library(ggalluvial)
+library(patchwork)
+library(ggrastr)
+library(ggpubr)
+library(here)
+
+```
+
+## Set color palette
+
+```{r}
+
+source("palette_selection.R")
+
+```
+
+## Load data
+
+```{r}
+
+umap_meta <- readRDS("../Data/sk_ser_overall_umap_meta_260614.rds")
+mp <- readr::read_tsv("../Data/k-7_metaprogram_scores.tsv.gz")
+annot_dat <- readr::read_tsv("../Data/sk_cohort_scpca_annot_mps_260817.tsv.gz")
+
+annot_dat_sub <- annot_dat %>%
+  select(scpca_library_id,cell_barcode,cell_type_assignment)
+colnames(annot_dat_sub)[2] <- "barcodes"
+
+## Combine data
+mp_wide <- mp %>%
+  pivot_wider(names_from="metaprogram",values_from="mp_score")
+
+### Add metaprograms
+umap_meta <- left_join(umap_meta,mp_wide,by=c("unique_id","barcodes"))
+
+### Add final cell annotations 
+umap_meta <- umap_meta %>%
+  mutate(scpca_library_id=sapply(strsplit(unique_id,split="-"),function(x) x[[1]])) %>%
+  left_join(.,annot_dat_sub,by=c("scpca_library_id","barcodes"))
+
+## Interrogate final data
+table(umap_meta$cell_type_assignment,useNA="always")
+
+## Immune seurat obj
+ser <- qread("../Data/sk_ser_final_immune_cell_annot_260609.qs")
+
+```
+
+## Immune frequnecies across samples 
+
+```{r}
+
+umap_meta %>%
+  select(participant_id,tumor_type,cell_type_assignment) %>%
+  select(cell_type_assignment) %>%
+  table()
+
+umap_meta %>%
+  select(participant_id,tumor_type,cell_type_assignment) %>%
+  mutate(immune_cell_cat=ifelse(grepl("B cells|macrophage|monocytes|Tconv|Treg|T cell|DCs|myeloid|NK|Plasma",cell_type_assignment),"Immune","Non-immune")) %>%
+  group_by(participant_id,tumor_type) %>%
+  mutate(cell_counts=n()) %>%
+  group_by(participant_id,tumor_type,immune_cell_cat) %>%
+  mutate(immune_cell_counts=sum(immune_cell_cat=="Immune")) %>%
+  mutate(immune_freq=immune_cell_counts/cell_counts) %>%
+  ungroup() %>%
+  select(participant_id,tumor_type,immune_freq) %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("primary","met"))) %>%
+  mutate(`Tumor type`=tumor_type) %>%
+  filter(!immune_freq==0) %>%
+  distinct() %>%
+  select(immune_freq) %>%
+  summary()
+
+umap_meta %>%
+  select(participant_id,tumor_type,cell_type_assignment) %>%
+  mutate(immune_cell_cat=ifelse(grepl("B cells|macrophage|monocytes|Tconv|Treg|T cell|DCs|myeloid|NK|Plasma",cell_type_assignment),"Immune","Non-immune")) %>%
+  group_by(participant_id,tumor_type) %>%
+  mutate(cell_counts=n()) %>%
+  group_by(participant_id,tumor_type,immune_cell_cat) %>%
+  mutate(immune_cell_counts=sum(immune_cell_cat=="Immune")) %>%
+  mutate(immune_freq=immune_cell_counts/cell_counts) %>%
+  ungroup() %>%
+  select(participant_id,tumor_type,immune_freq) %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("primary","met"))) %>%
+  mutate(`Tumor type`=tumor_type) %>%
+  filter(!immune_freq==0) %>%
+  distinct() %>%
+  select(immune_freq,tumor_type) %>%
+  mutate(imm_cat=ifelse(immune_freq>0.15,1,0)) %>%
+  select(-immune_freq) %>%
+  table() %>%
+  fisher.test()
+  
+```
+
+## Immune cell subsets
+
+```{r}
+
+imm_umap <- Embeddings(ser,reduction="umap")
+imm_meta <- ser@meta.data
+
+imm_umap_meta <- cbind(imm_umap,imm_meta)
+colnames(imm_umap_meta)[1:2] <- c("UMAP_1","UMAP_2")
+
+p1 <- imm_umap_meta %>%
+  mutate(`Immune subsets`=immune_final_annot) %>%
+  ggplot(.) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2),size=0.6,color="black")) +
+  rasterize(geom_point(aes(x=UMAP_1,y=UMAP_2,colour=`Immune subsets`),size=0.5)) +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        panel.grid = element_blank(),
+        panel.border = element_blank(),
+        legend.position="bottom"
+        )
+
+```
+
+## Immune cell composition 
+
+```{r}
+
+p2 <- imm_umap_meta %>%
+  group_by(participant_id,tumor_type) %>%
+  mutate(tot_cells=n()) %>%
+  group_by(participant_id,tumor_type,immune_final_annot) %>%
+  mutate(cell_counts=n()) %>%
+  mutate(cell_freq=cell_counts/tot_cells) %>%
+  ungroup() %>%
+  select(participant_id,tumor_type,immune_final_annot,cell_freq) %>%
+  distinct() %>%
+  mutate(part_tumor=paste(participant_id,tumor_type)) %>%
+  ggplot(.,aes(x=reorder(immune_final_annot,desc(cell_freq),FUN = median),y=cell_freq)) +
+  geom_boxplot(outlier.shape=NA) +
+  geom_jitter(width=0.2) +
+  xlab("") +
+  ylab("Proportion of all immune cells") +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  theme(
+    axis.text.x = element_text(angle=45,hjust=T)
+  )
+
+```
+
+## Heatmap of cell co-occurance 
+
+```{r}
+
+heat_dat <- imm_umap_meta %>%
+  group_by(participant_id,tumor_type) %>%
+  mutate(tot_cells=n()) %>%
+  group_by(participant_id,tumor_type,immune_final_annot) %>%
+  mutate(cell_counts=n()) %>%
+  mutate(cell_freq=cell_counts/tot_cells) %>%
+  ungroup() %>%
+  select(participant_id,tumor_type,immune_final_annot,cell_freq) %>%
+  distinct() %>% 
+  mutate(part_tumor=paste(participant_id,tumor_type)) %>%
+  pivot_wider(names_from="immune_final_annot",values_from="cell_freq")
+
+heat_dat_sub <- heat_dat %>%
+  select(-participant_id,-tumor_type,-part_tumor)
+
+heat_dat_sub[is.na(heat_dat_sub)] <- 0
+
+heat_dat_sub <- scale(heat_dat_sub)
+heat_dat_sub[heat_dat_sub>2] <- 2
+heat_dat_sub[heat_dat_sub< -2] <- -2
+rownames(heat_dat_sub) <- heat_dat$part_tumor
+
+heat_res <- pheatmap::pheatmap(t(heat_dat_sub),
+                               scale="none",
+                               color=figure2_diverging(100))
+
+cluster_assignments <- cutree(heat_res$tree_col, k = 4)
+
+annot_col <- data.frame(Clusters=as.factor(cluster_assignments))
+rownames(annot_col) <- heat_dat$part_tumor
+figure2_clusters <- setNames(figure2_discrete(4), as.character(1:4))
+
+heat_res2 <- pheatmap::pheatmap(t(heat_dat_sub),
+                               scale="none",
+                               annotation_col = annot_col,
+                               annotation_colors = list(Clusters=figure2_clusters),
+                               breaks=seq(-2,2,length.out=101),
+                               show_rownames = T,
+                               show_colnames=F,
+                               color=figure2_diverging(100),
+                               legend = F,
+                               annotation_legend = F
+                               )
+
+p3_raw <- ggplotify::as.ggplot(heat_res2)
+
+heat_res3 <- pheatmap::pheatmap(t(heat_dat_sub),
+                               scale="none",
+                               annotation_col = annot_col,
+                               annotation_colors = list(Clusters=figure2_clusters),
+                               breaks=seq(-2,2,length.out=101),
+                               show_rownames = T,
+                               show_colnames=F,
+                               color=figure2_diverging(100),
+                               legend =  F,
+                               annotation_legend = F
+                               )
+
+p3 <- ggplotify::as.ggplot(heat_res3)
+
+
+```
+
+## Drivers of each immune clusters 
+
+```{r}
+
+heat_dat_sub2 <- heat_dat %>%
+  select(-participant_id,-tumor_type,-part_tumor)
+heat_dat_sub2[is.na(heat_dat_sub2)] <- 0
+
+cor.test(heat_dat_sub2$`CD14+ monocytes`,heat_dat_sub2$`CD4+ Tconv`,method = "pearson")
+cor.test(heat_dat_sub2$`CD4+ Tconv`,heat_dat_sub2$`CD8+ T cells`,method="pearson")
+cor.test(heat_dat_sub2$`CD4+ Tconv`,heat_dat_sub2$`Mast cell`,method="pearson")
+cor.test(heat_dat_sub2$`CD4+ Tconv`,heat_dat_sub2$`CD163L1+ macrophages`,method="pearson")
+
+p4 <- heat_dat_sub2 %>%
+  ggplot(.,aes(x=`CD14+ monocytes`,y=`CD4+ Tconv`)) +
+  geom_point() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  xlab("CD14+ monocytes fraction") +
+  ylab("CD4+ Tconv fraction")
+
+p5 <- heat_dat_sub2 %>%
+  ggplot(.,aes(x=`CD4+ Tconv`,y=`CD8+ T cells`)) +
+  geom_point() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  xlab("CD4+ Tconv fraction") +
+  ylab("CD8+ T cells fraction")
+
+p6 <- heat_dat_sub2 %>%
+  ggplot(.,aes(x=`CD4+ Tconv`,y=`Mast cell`)) +
+  geom_point() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  xlab("CD4+ Tconv fraction") +
+  ylab("Mast cells fraction")
+
+p7 <- heat_dat_sub2 %>%
+  ggplot(.,aes(x=`CD4+ Tconv`,y=`CD163L1+ macrophages`)) +
+  geom_point() +
+  theme_bw(base_size=17,base_family="Helvetica") +
+  xlab("CD4+ Tconv fraction") +
+  ylab("CD163L1+ macrophages fraction")
+
+```
+
+## Evaluate immune populations between primary and met 
+
+```{r}
+
+imm_umap_meta %>%
+  group_by(participant_id,tumor_type) %>%
+  mutate(tot_cells=n()) %>%
+  group_by(participant_id,tumor_type,immune_final_annot) %>%
+  mutate(cell_counts=n()) %>%
+  mutate(cell_freq=cell_counts/tot_cells) %>%
+  ungroup() %>%
+  select(participant_id,tumor_type,immune_final_annot,cell_freq) %>%
+  distinct() %>%
+  split(.$immune_final_annot) %>%
+  lapply(.,function(x) {
+    x %>%
+      t.test(cell_freq~tumor_type,data=.)
+  }) %>%
+  sapply(.,function(x) {
+    x$p.value
+  }) %>% 
+  enframe() %>%
+  filter(value<0.05)
+
+p8_1 <- imm_umap_meta %>%
+  group_by(participant_id,tumor_type) %>%
+  mutate(tot_cells=n()) %>%
+  group_by(participant_id,tumor_type,immune_final_annot) %>%
+  mutate(cell_counts=n()) %>%
+  mutate(cell_freq=cell_counts/tot_cells) %>%
+  ungroup() %>%
+  select(participant_id,tumor_type,immune_final_annot,cell_freq) %>%
+  distinct() %>%
+  mutate(tumor_type=ifelse(tumor_type=="primary","Primary tumor","Metastatic tumor")) %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("Primary tumor","Metastatic tumor"))) %>% 
+  filter(immune_final_annot %in% c("CD14+ monocytes")) %>%
+  ggplot(.,aes(x=tumor_type,y=cell_freq)) +
+  geom_boxplot(outlier.shape=NA) +
+  geom_jitter(width=0.1) +
+  stat_compare_means(method="wilcox.test", label="p.format", label.y.npc=0.84, size=3) +
+  theme_bw(base_size=17,base_family="Helvetica")  +
+  ylab("Cell fraction") +
+  xlab("") +
+  ggtitle("CD14+ monocytes")
+
+p8_2 <- imm_umap_meta %>%
+  group_by(participant_id,tumor_type) %>%
+  mutate(tot_cells=n()) %>%
+  group_by(participant_id,tumor_type,immune_final_annot) %>%
+  mutate(cell_counts=n()) %>%
+  mutate(cell_freq=cell_counts/tot_cells) %>%
+  ungroup() %>%
+  select(participant_id,tumor_type,immune_final_annot,cell_freq) %>%
+  distinct() %>%
+  mutate(tumor_type=ifelse(tumor_type=="primary","Primary tumor","Metastatic tumor")) %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("Primary tumor","Metastatic tumor"))) %>% 
+  filter(immune_final_annot %in% c("Mast cell")) %>%
+  ggplot(.,aes(x=tumor_type,y=cell_freq)) +
+  geom_boxplot(outlier.shape=NA) +
+  geom_jitter(width=0.1) +
+  stat_compare_means(method="wilcox.test", label="p.format", label.y.npc=0.84, size=3) +
+  theme_bw(base_size=17,base_family="Helvetica")  +
+  ylab("Cell fraction") +
+  xlab("") +
+  ggtitle("Mast cells")
+
+p8_3 <- imm_umap_meta %>%
+  group_by(participant_id,tumor_type) %>%
+  mutate(tot_cells=n()) %>%
+  group_by(participant_id,tumor_type,immune_final_annot) %>%
+  mutate(cell_counts=n()) %>%
+  mutate(cell_freq=cell_counts/tot_cells) %>%
+  ungroup() %>%
+  select(participant_id,tumor_type,immune_final_annot,cell_freq) %>%
+  distinct() %>%
+  mutate(tumor_type=ifelse(tumor_type=="primary","Primary tumor","Metastatic tumor")) %>%
+  mutate(tumor_type=as.factor(tumor_type)) %>%
+  mutate(tumor_type=factor(tumor_type,levels=c("Primary tumor","Metastatic tumor"))) %>% 
+  filter(immune_final_annot %in% c("CD163L1+ macrophages")) %>%
+  ggplot(.,aes(x=tumor_type,y=cell_freq)) +
+  geom_boxplot(outlier.shape=NA) +
+  geom_jitter(width=0.1) +
+  stat_compare_means(method="wilcox.test", label="p.format", label.y.npc=0.84, size=3) +
+  theme_bw(base_size=17,base_family="Helvetica")  +
+  ylab("Cell fraction") +
+  xlab("") +
+  ggtitle("CD163L1+ macrophages")
+
+```
+
+## Figure 4 layout refinements for the palette variant
+```{r}
+# Wrapped, smaller labels retain full cell names while reducing the gap below p2.
+p2 <- p2 +
+  scale_x_discrete(labels=function(x) stringr::str_wrap(x, width=13)) +
+  theme(axis.text.x=element_text(angle=45, hjust=1, vjust=1,
+                                 size=9, lineheight=0.85))
+
+# A fixed-height grid strip keeps the key in the same band as p2's x labels.
+# Vector swatches and text stay sharp when the PDF is enlarged.
+key_x <- seq(0.04,0.57,length.out=100)
+cluster_x <- c(0.68,0.77,0.86,0.95)
+heat_keys <- grid::grobTree(
+  grid::rectGrob(x=key_x,y=0.65,width=0.54/100,height=0.22,
+                 gp=grid::gpar(fill=figure2_diverging(100),col=NA)),
+  grid::textGrob(c("-2","-1","0","1","2"),
+                 x=seq(0.04,0.57,length.out=5),y=0.34,
+                 gp=grid::gpar(fontsize=9,fontfamily="Helvetica")),
+  grid::textGrob("Scaled cell fraction (z score)",x=0.305,y=0.08,
+                 gp=grid::gpar(fontsize=9,fontfamily="Helvetica")),
+  grid::textGrob("Clusters",x=0.80,y=0.91,
+                 gp=grid::gpar(fontsize=9,fontfamily="Helvetica")),
+  grid::rectGrob(x=cluster_x,y=0.64,width=0.055,height=0.22,
+                 gp=grid::gpar(fill=unname(figure2_clusters),col=NA)),
+  grid::textGrob(as.character(1:4),x=cluster_x,y=0.33,
+                 gp=grid::gpar(fontsize=9,fontfamily="Helvetica"))
+)
+p3_raw <- ggplotify::as.ggplot(gridExtra::arrangeGrob(
+  heat_res2$gtable, heat_keys, ncol=1,
+  heights=grid::unit.c(grid::unit(1,"null"),grid::unit(0.70,"in"))
+))
+
+# Statistics shown in these panels use the same Spearman test as their labels.
+spearman_label <- function(x,y) {
+  ok <- is.finite(x) & is.finite(y)
+  test <- suppressWarnings(cor.test(x[ok],y[ok],method="spearman",exact=FALSE))
+  paste0("rho = ",sprintf("%.2f",unname(test$estimate)),
+         "\np = ",format.pval(test$p.value,digits=2,eps=0.001))
+}
+add_spearman <- function(plot,x,y) {
+  plot + annotate("label",x=-Inf,y=Inf,label=spearman_label(x,y),
+                  hjust=-0.05,vjust=1.1,size=3,label.size=0,
+                  fill="white")
+}
+p4 <- add_spearman(p4,heat_dat_sub2[["CD14+ monocytes"]],heat_dat_sub2[["CD4+ Tconv"]])
+p5 <- add_spearman(p5,heat_dat_sub2[["CD4+ Tconv"]],heat_dat_sub2[["CD8+ T cells"]])
+p6 <- add_spearman(p6,heat_dat_sub2[["CD4+ Tconv"]],heat_dat_sub2[["Mast cell"]])
+p7 <- add_spearman(p7,heat_dat_sub2[["CD4+ Tconv"]],heat_dat_sub2[["CD163L1+ macrophages"]])
+```
+
+## View plots
+
+```{r}
+
+p1
+p2
+p3_raw
+p4
+p5
+p6
+p7
+p8_1 
+p8_2
+p8_3
+
+```
