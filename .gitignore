@@ -62,3 +62,5 @@ src/*.dll
 *.tsv.gz
 *.tsv
 
+# Mac specific files
+.DS_Store
